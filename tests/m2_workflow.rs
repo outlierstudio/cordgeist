@@ -673,3 +673,110 @@ fn export_meta(png: &Path) -> PathBuf {
     name.push(".meta.json");
     png.with_file_name(name)
 }
+
+#[cfg(feature = "fake")]
+#[test]
+fn occupied_lease_file_cannot_orphan_the_daemon_grant() {
+    let root = dir();
+    let runtime = root.path();
+    let _stop = Stop(runtime);
+    assert!(
+        bin()
+            .arg("--runtime")
+            .arg(runtime)
+            .args(["daemon", "start"])
+            .env("CORDGEIST_SOFTWARE_BACKEND", "labeled-software-only")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let acquire = |file: &Path| {
+        run(
+            runtime,
+            &[
+                "--json",
+                "acquire",
+                "--device",
+                "software-phone",
+                "--reason",
+                "test",
+                "--lease-file",
+                file.to_str().unwrap(),
+            ],
+        )
+    };
+    let existing = runtime.join("existing");
+    std::fs::write(&existing, b"unchanged").unwrap();
+    assert!(!acquire(&existing).status.success());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"unchanged");
+    assert!(acquire(&runtime.join("fresh")).status.success());
+}
+
+#[cfg(feature = "fake")]
+#[test]
+fn restart_drops_old_grants_and_revoke_allows_immediate_reacquisition() {
+    let root = dir();
+    let runtime = root.path();
+    let _stop = Stop(runtime);
+    let start = || {
+        assert!(
+            bin()
+                .arg("--runtime")
+                .arg(runtime)
+                .args(["daemon", "start"])
+                .env("CORDGEIST_SOFTWARE_BACKEND", "labeled-software-only")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        )
+    };
+    let acquire = |name: &str| {
+        let path = runtime.join(name);
+        let reply = run(
+            runtime,
+            &[
+                "--json",
+                "acquire",
+                "--device",
+                "software-phone",
+                "--reason",
+                "restart",
+                "--lease-file",
+                path.to_str().unwrap(),
+                "--idle-ttl-s",
+                "180",
+            ],
+        );
+        assert!(reply.status.success());
+        serde_json::from_slice::<serde_json::Value>(&reply.stdout).unwrap()
+    };
+    start();
+    let old = acquire("old");
+    assert!(run(runtime, &["daemon", "stop"]).status.success());
+    start();
+    let fresh = acquire("fresh");
+    assert!(old["bootId"] != fresh["bootId"]);
+    assert!(
+        !run(
+            runtime,
+            &[
+                "release",
+                "--lease-file",
+                runtime.join("old").to_str().unwrap()
+            ]
+        )
+        .status
+        .success()
+    );
+    let revoked = run(
+        runtime,
+        &["--json", "lease", "revoke", "--device", "software-phone"],
+    );
+    assert!(revoked.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&revoked.stdout).unwrap();
+    let ended = &body["outcome"]["result"]["value"]["leaseId"];
+    assert!(ended.is_string() && ended == &fresh["outcome"]["result"]["value"]["auth"]["leaseId"]);
+    acquire("successor");
+}

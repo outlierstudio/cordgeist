@@ -22,14 +22,13 @@ archive="$out/$name.tar.gz"
 tmp=$(mktemp -d "$out/stage.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 stage="$tmp/$name"
-mkdir -p "$stage/bin" "$stage/lib" "$stage/sources" "$stage/verification" "$stage/third-party-notices" "$stage/packaging"
+mkdir -p "$stage/bin" "$stage/lib" "$stage/sources" "$stage/verification" "$stage/third-party-notices" "$stage/packaging" "$stage/docs/evidence" "$stage/assets" "$stage/skills/cordgeist-shell"
 cp "$binary" "$stage/bin/cordgeist.bin"
 chmod 755 "$stage/bin/cordgeist.bin"
 cp -L "$native/libaoahid.so.2" "$native/libusb-1.0.so.0" "$stage/lib/"
-symbols=$(nm -D "$stage/lib/libaoahid.so.2")
-[[ $symbols != *cg_test_discovery_seed* ]] || { echo 'Software-fake native library refused.' >&2; exit 2; }
+./scripts/check-native-linkage.sh "$stage/bin/cordgeist.bin" "$stage/lib/libaoahid.so.2"
 for file in "$stage/bin/cordgeist.bin" "$stage/lib/"*; do
-    objdump -T "$file" | sed "s|$stage/||g" > "$stage/verification/$(basename "$file").objdump.txt"
+    objdump -T "$file" > "$stage/verification/$(basename "$file").objdump.txt"
 done
 python3 - "$stage/verification" <<'PY'
 from pathlib import Path
@@ -45,22 +44,19 @@ for file in README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md CHANGELOG.md; do
 done
 for file in 51-cordgeist.rules UDEV.md PORTABLE-BUILD.md; do git show "HEAD:packaging/$file" > "$stage/packaging/$file"; done
 git show HEAD:scripts/portable-build-inner.sh > "$stage/packaging/portable-build-inner.sh"
-# Ship the committed public docs, including nested acceptance evidence and links.
-while IFS= read -r file; do
-    mkdir -p "$stage/$(dirname "$file")"
-    git show "HEAD:$file" > "$stage/$file"
-done < <(git ls-tree -r --name-only HEAD docs)
+for file in docs/api.md docs/contracts.json docs/setup-linux.md docs/cli.md docs/mcp.md docs/media.md docs/dependencies.md docs/remote.md docs/tunnel.md docs/macos.md docs/windows.md docs/bluetooth.md docs/validation.md; do git show "HEAD:$file" > "$stage/$file"; done
+git show HEAD:skills/cordgeist-shell/SKILL.md > "$stage/skills/cordgeist-shell/SKILL.md"
+git show HEAD:assets/v1-test-area.html > "$stage/assets/owned-test-area.html"
+git show HEAD:tests/fixtures/synthetic.png > "$stage/assets/owned-test.png"
+while IFS= read -r file; do git show "HEAD:$file" > "$stage/$file"; done < <(git ls-files 'docs/evidence/*.md')
 cp -a vendor/notices/. "$stage/third-party-notices/"
-mkdir -p "$stage/third-party-notices/libaoahid"
-for file in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
-    git show "HEAD:vendor/libaoahid/$file" > "$stage/third-party-notices/libaoahid/$file"
-done
 export CARGO_NET_OFFLINE=true
 python3 scripts/collect-notices.py "$stage/third-party-notices/rust"
 cp "$usb_source" "$stage/sources/libusb-1.0.30.tar.gz"
 git archive --format=tar HEAD | gzip -n > "$stage/sources/cordgeist-source.tar.gz"
 printf '%s\n' "$source_commit" > "$stage/SOURCE_COMMIT"
 printf '%s\n' "$binary_source" > "$stage/BINARY_SOURCE_COMMIT"
+objdump -T "$stage/bin/cordgeist.bin" "$stage/lib/"* 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1 > "$stage/GLIBC_MAX"
 sha256sum "$stage/bin/cordgeist.bin" | awk '{print $1}' > "$stage/BINARY_SHA256"
 cat > "$stage/cordgeist" <<'WRAPPER'
 #!/bin/sh
@@ -70,6 +66,6 @@ exec "$here/bin/cordgeist.bin" "$@"
 WRAPPER
 chmod 755 "$stage/cordgeist"
 (cd "$stage" && find . -type f ! -name MANIFEST.sha256 -exec sha256sum {} \; | LC_ALL=C sort > MANIFEST.sha256 && sha256sum -c MANIFEST.sha256 >/dev/null)
-tar --owner=0 --group=0 --numeric-owner -C "$tmp" -czf "$archive" "$name"
+tar -C "$tmp" -czf "$archive" "$name"
 (cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 printf '%s\n' "$archive"

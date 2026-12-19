@@ -282,12 +282,12 @@ fn catalogue_matches_public_api_and_effect_requirements() {
         assert!(api.contains(&format!("`{}`", op.method)));
         if matches!(op.effect, Effect::Input) {
             assert!(op.lease);
-            // App launch and fixed buttons have route/authority fencing but no
+            // Android app controls have route/authority fencing but no
             // pixel target; every coordinate input still requires a frame.
             assert!(op.frame || op.method == "input.android");
         }
     }
-    assert_eq!(OPERATIONS.len(), 20);
+    assert_eq!(OPERATIONS.len(), 24);
     let setup = OPERATIONS
         .iter()
         .find(|op| op.method == "setup.calibrate")

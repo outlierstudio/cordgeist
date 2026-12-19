@@ -60,3 +60,21 @@ fn concurrent_allocation_is_unique_and_permissions_are_checked() {
     let odd = dir.path().join("nested/../lease.json");
     assert!(LeaseFile::open(&odd).is_err());
 }
+
+#[test]
+fn lease_access_rechecks_parent_privacy_and_exhausted_sequences() {
+    let dir = dir();
+    let path = dir.path().join("lease.json");
+    let mut exhausted = grant();
+    exhausted.next_seq = ActionSeq(u64::MAX);
+    let file = LeaseFile::create(&path, &exhausted).unwrap();
+    assert!(
+        file.allocate().is_err(),
+        "Never reuse a saturated action sequence"
+    );
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        file.auth().is_err(),
+        "Recheck private parent before reading authority"
+    );
+}

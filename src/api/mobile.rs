@@ -22,22 +22,30 @@ pub struct UiElement {
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum AndroidCommand {
-    LaunchApp { package: String },
-    PressButton { button: AndroidButton },
-}
-#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum AndroidButton {
-    Back,
-    Home,
-    Enter,
+    LaunchApp {
+        package: String,
+    },
+    TerminateApp {
+        package: String,
+    },
+    OpenUrl {
+        url: String,
+    },
+    /// Android user_rotation value 0-3 (0°,90°,180°,270°).
+    SetOrientation {
+        rotation: u8,
+    },
 }
 impl AndroidCommand {
     pub fn validate(&self) -> Result<(), ErrorCode> {
         match self {
-            Self::LaunchApp { package } if !valid_app_name(package) => {
+            Self::LaunchApp { package } | Self::TerminateApp { package }
+                if !valid_app_name(package) =>
+            {
                 Err(ErrorCode::InvalidRequest)
             }
+            Self::OpenUrl { url } if !valid_url(url) => Err(ErrorCode::InvalidRequest),
+            Self::SetOrientation { rotation } if *rotation > 3 => Err(ErrorCode::InvalidRequest),
             _ => Ok(()),
         }
     }
@@ -49,16 +57,24 @@ impl AndroidCommand {
                 if !valid_package(package) || !package.contains('.') {
                     return Err(ErrorCode::InvalidRequest);
                 }
-                format!("monkey -p {package} -c android.intent.category.LAUNCHER 1")
+                format!(
+                    "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {package}"
+                )
             }
-            Self::PressButton { button } => format!(
-                "input keyevent {}",
-                match button {
-                    AndroidButton::Back => 4,
-                    AndroidButton::Home => 3,
-                    AndroidButton::Enter => 66,
+            Self::TerminateApp { package } => {
+                if !valid_package(package) || !package.contains('.') {
+                    return Err(ErrorCode::InvalidRequest);
                 }
-            ),
+                format!("am force-stop '{package}'")
+            }
+            Self::OpenUrl { url } => {
+                format!("am start -a android.intent.action.VIEW -d '{url}'")
+            }
+            Self::SetOrientation { rotation } => {
+                format!(
+                    "settings put system accelerometer_rotation 0 ; settings put system user_rotation {rotation}"
+                )
+            }
         })
     }
 }
@@ -81,6 +97,13 @@ pub struct AppsResult {
     pub apps: Vec<InstalledApp>,
 }
 
+/// Only http/https URLs may reach a shell; single-quoted content must not
+/// contain a quote itself, whitespace or any non-graphic byte.
+pub fn valid_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= 2048
+        && url.bytes().all(|b| b.is_ascii_graphic() && b != b'\'')
+}
 pub fn valid_package(package: &str) -> bool {
     !package.is_empty()
         && package.len() <= 255
@@ -148,15 +171,13 @@ mod launch_budget_tests {
                 package: "Chrome".into(),
             },
         };
-        let button = Call::Android {
+        let other = Call::Android {
             auth,
             seq: ActionSeq(2),
-            command: AndroidCommand::PressButton {
-                button: AndroidButton::Back,
-            },
+            command: AndroidCommand::SetOrientation { rotation: 0 },
         };
         assert!(launch.is_app_launch());
-        assert!(!button.is_app_launch());
+        assert!(!other.is_app_launch());
         assert!(!Call::Status.is_app_launch());
         assert_eq!(APP_LAUNCH_TIMEOUT_MS, 4_000);
     }

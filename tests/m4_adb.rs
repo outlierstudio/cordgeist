@@ -42,6 +42,7 @@ if "mkdir -p '/sdcard/" in text:
     sys.exit(0)
 if " push " in " " + text:
     assert os.path.exists(os.path.join(here, "directory-ready")), "first copy requires directory preparation"
+    if mode == "stall": time.sleep(5)
     if mode == "hold":
         deadline = time.time() + 1.0
         while time.time() < deadline and not os.path.exists(os.path.join(here, "release")):
@@ -59,6 +60,9 @@ if " push " in " " + text:
         sizes.write(remote + " " + str(size) + "\n")
     sys.exit(0)
 if "wc -c" in text:
+    if mode == "offline-count":
+        sys.stderr.write("error: device offline\n")
+        sys.exit(1)
     remote = text.split("'", 2)[1]
     size = "0"
     for line in open(os.path.join(here, "sizes")):
@@ -68,7 +72,7 @@ if "wc -c" in text:
     print(size)
     sys.exit(0)
 if "get-current-user" in text:
-    print("0")
+    print("10" if mode == "secondary" else "0")
     sys.exit(0)
 if "scan_file" in text:
     if mode == "deny":
@@ -162,10 +166,8 @@ fn assert_supervisor(log: &str) {
 }
 #[test]
 fn fake_adb_supervisor_covers_transfer_faults_and_scan_denial() {
-    let kept = fixtures::build_root().join(format!("m4-adb-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&kept);
-    std::fs::create_dir_all(&kept).unwrap();
-    let root = kept.as_path();
+    let kept = fixtures::private_tempdir();
+    let root = kept.path();
     let runtime = root.join("runtime");
     std::fs::create_dir(&runtime).unwrap();
     std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -175,6 +177,10 @@ fn fake_adb_supervisor_covers_transfer_faults_and_scan_denial() {
     let lease = lease(&runtime);
     let image = runtime.join("photo.png");
     std::fs::write(&image, png()).unwrap();
+    mode(root, "secondary");
+    let denied = push(&runtime, &lease, &image, 5);
+    assert_ne!(denied.status.code(), Some(0));
+    assert!(!argv(root).contains("mkdir"));
     mode(root, "mkdir-denied");
     let blocked = push(&runtime, &lease, &image, 6);
     assert_ne!(blocked.status.code(), Some(0));
@@ -189,7 +195,7 @@ fn fake_adb_supervisor_covers_transfer_faults_and_scan_denial() {
     );
     let body = media(&first);
     assert_eq!(body["copied"]["state"], "known");
-    assert_eq!(body["indexed"]["state"], "known");
+    assert_eq!(body["indexed"]["state"], "unknown");
     assert_eq!(body["pickerVerified"]["state"], "unknown");
     assert_eq!(body["uri"], "content://media/external/images/media/7");
     let log = argv(root);
@@ -242,7 +248,7 @@ fn fake_adb_supervisor_covers_transfer_faults_and_scan_denial() {
         "scan-file unavailable"
     );
     assert!(media(&missing)["uri"].is_null());
-    let hostile = runtime.join("hostile.png");
+    let hostile = root.join("outside-runtime.png");
     std::fs::write(&hostile, png()).unwrap();
     let before = argv(root).len();
     let hostile_out = push(&runtime, &lease, &hostile, 14);
@@ -252,13 +258,15 @@ fn fake_adb_supervisor_covers_transfer_faults_and_scan_denial() {
     let mime = push(&runtime, &lease, &notes, 15);
     assert_ne!(mime.status.code(), Some(0));
     assert_eq!(argv(root).len(), before);
+    mode(root, "offline-count");
+    let unavailable = push(&runtime, &lease, &image, 16);
+    let failure: serde_json::Value = serde_json::from_slice(&unavailable.stdout).unwrap();
+    assert_eq!(failure["outcome"]["error"]["code"], "device-disconnected");
 }
 #[test]
 fn one_sequence_reserves_one_transfer() {
-    let kept = fixtures::build_root().join(format!("m4-adb-reserve-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&kept);
-    std::fs::create_dir_all(&kept).unwrap();
-    let root = kept.as_path();
+    let kept = fixtures::private_tempdir();
+    let root = kept.path();
     let runtime = root.join("runtime");
     std::fs::create_dir(&runtime).unwrap();
     std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -310,11 +318,21 @@ fn one_sequence_reserves_one_transfer() {
     assert_ne!(interrupted.status.code(), Some(0));
     mode(root, "ok");
     let retried = push(&runtime, &lease, &first_file, 22);
-    assert_eq!(
-        retried.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&retried.stdout)
-    );
-    assert_eq!(argv(root).matches("\0push\0").count(), 3);
+    assert_ne!(retried.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&retried.stdout).contains("process-failed"));
+    assert_eq!(argv(root).matches("\0push\0").count(), 2);
+    mode(root, "stall");
+    assert!(!push(&runtime, &lease, &first_file, 23).status.success());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while std::fs::read_dir(&runtime)
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|ext| ext == "partial"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "local partial survived cancellation"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }

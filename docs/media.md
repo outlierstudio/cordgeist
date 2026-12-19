@@ -4,7 +4,7 @@
 writes bytes onto this host. Staging success is not import success. A remote
 path or URL is not a host file, and this command does not fetch one.
 
-OCR stays unavailable. `pickerVerified` is not set from software tests. A
+The private staging directory holds at most 64 entries. Remove staged files after use. `pickerVerified` is not set from software tests. A
 copied file remains when indexing fails. Repeating the same `--seq` returns
 the original destination and does not create another final asset.
 
@@ -36,3 +36,5 @@ Note 9 SM-N960F / Android 10 build QP1A.190711.020.N960FXXU4DSLB live copy
 and same-sequence retry were measured: copied known, indexed error (scan-file
 timeout), picker unknown, no URI. This is an honest partial result; no gallery
 visibility is claimed. Broader historical G1–G4 media acceptance remains outside v1.
+
+A scan URI alone leaves indexing unknown. Verify row metadata and picker visibility separately.

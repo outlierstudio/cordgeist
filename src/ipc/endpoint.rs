@@ -33,6 +33,26 @@ fn private(file: &File, mode: u32) -> io::Result<()> {
     }
     Ok(())
 }
+/// Path that names the open directory `fd` itself, so socket operations stay
+/// inside the fd-owned private directory. Linux uses /proc/self/fd; other unix
+/// targets (macOS) resolve it with fcntl(F_GETPATH).
+#[cfg(target_os = "linux")]
+fn fd_path(fd: std::os::unix::io::RawFd) -> io::Result<std::path::PathBuf> {
+    Ok(std::path::PathBuf::from(format!("/proc/self/fd/{fd}")))
+}
+#[cfg(not(target_os = "linux"))]
+fn fd_path(fd: std::os::unix::io::RawFd) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    let result = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+        &buf[..len],
+    )))
+}
 // A full live listener backlog must not turn startup into an unbounded wait.
 fn probe(path: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
@@ -45,6 +65,9 @@ fn probe(path: &Path) -> io::Result<()> {
     for (target, byte) in address.sun_path.iter_mut().zip(bytes) {
         *target = *byte as _;
     }
+    // SOCK_CLOEXEC/SOCK_NONBLOCK in the type field are Linux-only; on other
+    // unix targets set the same flags with fcntl after the socket exists.
+    #[cfg(target_os = "linux")]
     let fd = unsafe {
         libc::socket(
             libc::AF_UNIX,
@@ -52,8 +75,20 @@ fn probe(path: &Path) -> io::Result<()> {
             0,
         )
     };
+    #[cfg(not(target_os = "linux"))]
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0
+            || libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) < 0
+        {
+            let error = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(error);
+        }
     }
     let owned = unsafe { File::from_raw_fd(fd) };
     let result = unsafe {
@@ -118,7 +153,7 @@ impl Endpoint {
         }
         lock.try_lock()
             .map_err(|_| io::Error::from(io::ErrorKind::AddrInUse))?;
-        let base = std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        let base = fd_path(directory.as_raw_fd())?;
         let path = base.join("daemon.sock");
         match std::fs::symlink_metadata(&path) {
             Ok(m) => {
@@ -138,6 +173,12 @@ impl Endpoint {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
+        }
+        // Clear the previous owner's stop request before clients can see our socket.
+        match std::fs::remove_file(base.join("stop")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         let listener = UnixListener::bind(&path)?;
         // Directory is private throughout bind; expose a 0600 socket before readiness.
@@ -160,10 +201,10 @@ impl Endpoint {
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        let path = std::path::PathBuf::from(format!(
-            "/proc/self/fd/{}/daemon.sock",
-            self.directory.as_raw_fd()
-        ));
+        let Ok(path) = fd_path(self.directory.as_raw_fd()).map(|p| p.join("daemon.sock")) else {
+            let _ = self.lock.unlock();
+            return;
+        };
         if let Ok(m) = std::fs::symlink_metadata(&path)
             && (m.dev(), m.ino()) == self.identity
         {
@@ -172,4 +213,20 @@ impl Drop for Endpoint {
         // Explicit unlock avoids inherited descriptors extending the logical lock.
         let _ = self.lock.unlock();
     }
+}
+
+#[test]
+fn stale_stop_is_cleared_before_discovery_but_contenders_preserve_live_stop() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let stop = root.path().join("cordgeist/stop");
+    let previous = Endpoint::bind(root.path()).unwrap();
+    File::create(&stop).unwrap();
+    drop(previous);
+    let _owner = Endpoint::bind(root.path()).unwrap();
+    assert!(!stop.exists());
+    File::create(&stop).unwrap();
+    assert!(Endpoint::bind(root.path()).is_err());
+    assert!(stop.exists());
 }

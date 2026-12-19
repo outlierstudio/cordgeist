@@ -78,6 +78,12 @@ impl Prerequisites {
         self.observation = Some((frame, mapping));
         Ok(())
     }
+    pub(crate) fn require_remaining(&self, now: u64, minimum_ms: u64) -> Result<(), ErrorCode> {
+        if minimum_ms > 0 && !self.ready(now.saturating_add(minimum_ms)) {
+            return Err(ErrorCode::FrameExpired);
+        }
+        Ok(())
+    }
     pub(crate) fn ready(&self, now: u64) -> bool {
         self.identity().is_ok()
             && self.observation.as_ref().is_some_and(|(f, _)| {
@@ -111,7 +117,7 @@ impl Prerequisites {
 }
 
 impl Prerequisites {
-    /// Non-coordinate app/button controls need exact authority/route but no image.
+    /// Non-coordinate app controls need exact authority/route but no image.
     pub(crate) fn check_identity(&self, auth: &LeaseAuth) -> Result<(), ErrorCode> {
         self.identity()?;
         if self.route.boot_id != auth.boot_id

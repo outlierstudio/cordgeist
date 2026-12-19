@@ -197,6 +197,8 @@ pub enum ErrorCode {
     ProtocolVersionUnsupported,
     #[error("backend-unavailable")]
     BackendUnavailable,
+    #[error("device-unknown")]
+    DeviceUnknown,
     #[error("device-identity-ambiguous")]
     DeviceIdentityAmbiguous,
     #[error("lease-invalid")]
@@ -387,6 +389,34 @@ pub const OPERATIONS: &[Operation] = &[
         mcp: true,
     },
     Operation {
+        method: "input.drag",
+        effect: Effect::Input,
+        lease: true,
+        frame: true,
+        mcp: true,
+    },
+    Operation {
+        method: "input.doubletap",
+        effect: Effect::Input,
+        lease: true,
+        frame: true,
+        mcp: true,
+    },
+    Operation {
+        method: "observations.viewport",
+        effect: Effect::Read,
+        lease: true,
+        frame: false,
+        mcp: true,
+    },
+    Operation {
+        method: "apps.foreground",
+        effect: Effect::Read,
+        lease: true,
+        frame: false,
+        mcp: true,
+    },
+    Operation {
         method: "actions.status",
         effect: Effect::Read,
         lease: true,
@@ -405,7 +435,7 @@ pub const OPERATIONS: &[Operation] = &[
         effect: Effect::Read,
         lease: true,
         frame: false,
-        mcp: false,
+        mcp: true,
     },
     Operation {
         method: "media.push",
@@ -501,6 +531,28 @@ pub enum Call {
         frame_id: FrameId,
         key: String,
     },
+    #[serde(rename = "input.drag")]
+    Drag {
+        auth: LeaseAuth,
+        seq: ActionSeq,
+        frame_id: FrameId,
+        from: Point,
+        to: Point,
+        #[serde(default)]
+        dwell_ms: u32,
+        duration_ms: u32,
+    },
+    #[serde(rename = "input.doubletap")]
+    DoubleTap {
+        auth: LeaseAuth,
+        seq: ActionSeq,
+        frame_id: FrameId,
+        point: Point,
+    },
+    #[serde(rename = "observations.viewport")]
+    Viewport { auth: LeaseAuth },
+    #[serde(rename = "apps.foreground")]
+    ForegroundApp { auth: LeaseAuth },
     #[serde(rename = "actions.status")]
     ActionStatus { auth: LeaseAuth, seq: ActionSeq },
     #[serde(rename = "actions.cancel")]
@@ -509,6 +561,7 @@ pub enum Call {
     Text {
         auth: LeaseAuth,
         frame_id: Option<FrameId>,
+        #[serde(default)]
         language: String,
     },
     #[serde(rename = "media.push")]
@@ -551,3 +604,35 @@ pub use response::*;
 
 mod mobile;
 pub use mobile::*;
+
+pub const DEFAULT_OPERATION_MS: u64 = 1500;
+pub(crate) const MAX_TEXT_MS: u64 = 120_000;
+pub(crate) const MAX_GESTURE_MS: u64 = 10_000;
+const GESTURE_OVERHEAD_MS: u64 = 500;
+pub(crate) const MAX_GESTURE_BUDGET_MS: u64 = MAX_GESTURE_MS + GESTURE_OVERHEAD_MS;
+impl Call {
+    pub fn budget_ms(&self, ordinary_ms: u64) -> u64 {
+        match self {
+            Self::Hold { duration_ms, .. }
+            | Self::Swipe { duration_ms, .. }
+            | Self::Drag { duration_ms, .. } => {
+                let dwell = if let Self::Drag { dwell_ms, .. } = self {
+                    u64::from(*dwell_ms)
+                } else {
+                    0
+                };
+                ordinary_ms.max(
+                    (u64::from(*duration_ms) + dwell).min(MAX_GESTURE_MS) + GESTURE_OVERHEAD_MS,
+                )
+            }
+            Self::Type { text, submit, .. } => {
+                let chords = text.len().min(4096) as u64 + u64::from(*submit);
+                (DEFAULT_OPERATION_MS + chords * 35).min(MAX_TEXT_MS)
+            }
+            Self::Calibrate { .. } => 60_000,
+            Self::Screenshot { .. } | Self::Elements { .. } | Self::Text { .. } => 10_000,
+            _ if self.is_app_launch() => APP_LAUNCH_TIMEOUT_MS,
+            _ => ordinary_ms,
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! Explicitly authorized Android app/button controls, on the existing owner thread.
+//! Explicitly authorized Android app controls, on the existing owner thread.
 //! Touch/swipe/ASCII never use this path. Every outcome identifies ADB transport.
 use crate::{
     api::*,
@@ -16,7 +16,7 @@ pub(crate) fn submit(
 ) -> ReportResult {
     let denied = |code| ReportResult {
         delivery: Delivery::NotSent,
-        error: Some(Failure::at(code, "adb-app-or-button")),
+        error: Some(Failure::at(code, "adb-android-control")),
     };
     if let Err(code) = command
         .validate()
@@ -30,16 +30,7 @@ pub(crate) fn submit(
     if Instant::now() >= deadline {
         return denied(ErrorCode::ProcessTimeout);
     }
-    let Some(path) = crate::adb::configured_path() else {
-        return denied(ErrorCode::BackendUnavailable);
-    };
-    let adb = match crate::adb::Adb::new(
-        path,
-        std::env::var("CORDGEIST_ADB_PORT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(5037),
-    ) {
+    let adb = match crate::adb::Adb::configured() {
         Ok(adb) => adb,
         Err(code) => return denied(code),
     };
@@ -66,12 +57,12 @@ pub(crate) fn submit(
             delivery: Delivery::Unknown,
             error: Some(Failure::at(
                 ErrorCode::ProcessFailed,
-                "adb-app-or-button-exit",
+                "adb-android-control-exit",
             )),
         },
         Err(code) => ReportResult {
             delivery: Delivery::Unknown,
-            error: Some(Failure::at(code, "adb-app-or-button")),
+            error: Some(Failure::at(code, "adb-android-control")),
         },
     }
 }

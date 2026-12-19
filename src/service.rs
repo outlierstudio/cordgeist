@@ -25,6 +25,11 @@ use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 pub type CaptureFuture<'a> = Pin<Box<dyn Future<Output = Result<Capture, ErrorCode>> + Send + 'a>>;
+pub type ViewportFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(Size, Rotation), ErrorCode>> + Send + 'a>>;
+pub type ForegroundFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<String>, ErrorCode>> + Send + 'a>>;
+type InstalledOcr = (Arc<Mutex<Box<dyn crate::backend::Ocr + Send>>>, Vec<String>);
 /// Trusted owned observation boundary. Implementations must honor cancellation;
 /// service additionally bounds callers and concurrent operations.
 pub trait CaptureSource: Send + Sync {
@@ -35,6 +40,22 @@ pub trait CaptureSource: Send + Sync {
         _cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<ElementCapture, ErrorCode>> + Send + 'a>> {
         Box::pin(async { Err(ErrorCode::CaptureUnavailable) })
+    }
+    /// Current logical display size + rotation without a full capture.
+    fn viewport<'a>(
+        &'a self,
+        _route: ResolvedRoute,
+        _cancel: CancellationToken,
+    ) -> ViewportFuture<'a> {
+        Box::pin(async { Err(ErrorCode::MetadataUnsupported) })
+    }
+    /// Package of the foreground activity, when the adapter can read it.
+    fn foreground_app<'a>(
+        &'a self,
+        _route: ResolvedRoute,
+        _cancel: CancellationToken,
+    ) -> ForegroundFuture<'a> {
+        Box::pin(async { Err(ErrorCode::MetadataUnsupported) })
     }
     fn apps<'a>(
         &'a self,
@@ -56,12 +77,30 @@ pub trait CaptureSource: Send + Sync {
     }
 }
 pub struct ElementCapture {
+    pub empty_webview: bool,
     pub elements: Vec<UiElement>,
     pub display: Size,
     pub rotation: Rotation,
     pub build: String,
     pub descriptor: String,
     pub backend: String,
+}
+impl ElementCapture {
+    fn into_result(self, frame: Frame) -> ElementsResult {
+        let mut warnings = if self.backend == "software-fake" {
+            vec!["SOFTWARE FAKE UI DATA; not hardware evidence".into()]
+        } else {
+            crate::geometry::rotation_warnings(self.rotation)
+        };
+        if self.empty_webview {
+            warnings.push("WebView has no exposed children. Use a fresh mobile_take_screenshot for page targets. Browser controls are separate.".into());
+        }
+        ElementsResult {
+            frame,
+            elements: self.elements,
+            warnings,
+        }
+    }
 }
 pub struct Capture {
     pub png: Vec<u8>,
@@ -107,6 +146,7 @@ impl CaptureSource for AdbCapture {
                 return Err(ErrorCode::GeometryChanged);
             }
             Ok(ElementCapture {
+                empty_webview: crate::android_ui::empty_webview(&xml),
                 elements: crate::android_ui::parse(&xml, after.logical)?,
                 display: after.logical,
                 rotation: after.rotation,
@@ -114,6 +154,38 @@ impl CaptureSource for AdbCapture {
                 descriptor: self.descriptor.clone(),
                 backend: self.backend.clone(),
             })
+        })
+    }
+    fn viewport<'a>(
+        &'a self,
+        route: ResolvedRoute,
+        cancel: CancellationToken,
+    ) -> ViewportFuture<'a> {
+        Box::pin(async move {
+            self.adb
+                .check_attachment(route.adb_attachment(), cancel.clone())
+                .await?;
+            let viewport = self.adb.viewport(&route.target(), cancel).await?;
+            Ok((viewport.logical, viewport.rotation))
+        })
+    }
+    fn foreground_app<'a>(
+        &'a self,
+        route: ResolvedRoute,
+        cancel: CancellationToken,
+    ) -> ForegroundFuture<'a> {
+        Box::pin(async move {
+            self.adb
+                .check_attachment(route.adb_attachment(), cancel.clone())
+                .await?;
+            let package = self
+                .adb
+                .foreground_app(&route.target(), cancel.clone())
+                .await?;
+            self.adb
+                .check_attachment(route.adb_attachment(), cancel)
+                .await?;
+            Ok(package)
         })
     }
     fn apps<'a>(
@@ -266,27 +338,11 @@ struct DeviceState {
     frames: FrameCache,
     high_water: u64,
     records: VecDeque<Record>,
-    media: HashMap<u64, StoredMedia>,
-    /// Claimed before a transfer starts. Dropped if that transfer does not finish.
-    media_reserved: HashMap<u64, Reservation>,
-}
-struct Reservation {
-    digest: [u8; 32],
-    kind: MediaKind,
-}
-struct ClearReservation<'a> {
-    state: &'a Mutex<DeviceState>,
-    gate: &'a std::sync::Condvar,
-    seq: u64,
-}
-impl Drop for ClearReservation<'_> {
-    fn drop(&mut self) {
-        self.state.lock().unwrap().media_reserved.remove(&self.seq);
-        self.gate.notify_all();
-    }
+    media: VecDeque<StoredMedia>,
 }
 struct StoredMedia {
-    result: MediaPushResult,
+    seq: ActionSeq,
+    result: watch::Receiver<Option<Result<MediaPushResult, ErrorCode>>>,
     digest: [u8; 32],
     kind: MediaKind,
 }
@@ -299,7 +355,6 @@ struct Device {
     ordinary: Arc<Semaphore>,
     token: WorkerToken,
     state: Mutex<DeviceState>,
-    media_gate: std::sync::Condvar,
 }
 impl Device {
     fn profile(&self) -> Profile {
@@ -321,6 +376,9 @@ pub struct Service {
     media_root: Mutex<Option<std::path::PathBuf>>,
     /// Redacted discovery result. No serial, USB path, or session.
     discovery: Mutex<DiscoveryNote>,
+    /// Local OCR engine when the host provides one (tesseract). Detection
+    /// result, languages included, is captured at daemon start.
+    ocr: Mutex<Option<InstalledOcr>>,
     #[cfg(all(target_os = "linux", feature = "native-aoa"))]
     phone: tokio::sync::Mutex<Option<crate::discovery_service::DiscoveryService<crate::adb::Adb>>>,
     #[cfg(all(target_os = "linux", feature = "native-aoa"))]
@@ -397,6 +455,7 @@ impl Service {
                 device_id: None,
                 attachment: None,
             }),
+            ocr: Mutex::new(None),
             #[cfg(all(target_os = "linux", feature = "native-aoa"))]
             phone: tokio::sync::Mutex::new(None),
             #[cfg(all(target_os = "linux", feature = "native-aoa"))]
@@ -476,6 +535,29 @@ impl Service {
     pub fn set_media_root(&self, path: std::path::PathBuf) {
         *self.media_root.lock().unwrap() = Some(path);
     }
+    /// Install a locally detected OCR engine. Languages are the engine's own
+    /// reported list; an empty list refuses installation.
+    pub fn install_ocr(&self, ocr: Box<dyn crate::backend::Ocr + Send>, languages: Vec<String>) {
+        if languages.is_empty() {
+            return;
+        }
+        *self.ocr.lock().unwrap() = Some((Arc::new(Mutex::new(ocr)), languages));
+    }
+    fn apply_ocr(&self, caps: &mut DeviceCapabilities) {
+        if let Some((_, languages)) = self.ocr.lock().unwrap().as_ref() {
+            caps.ocr = Capability {
+                evidence: Evidence::Detected,
+                reason: "Local tesseract subprocess; word coordinates use the returned frame's image pixels".into(),
+                profile: None,
+            };
+            caps.ocr_languages = languages.clone();
+        }
+    }
+    fn unbound_capabilities(&self) -> DeviceCapabilities {
+        let mut caps = capabilities();
+        self.apply_ocr(&mut caps);
+        caps
+    }
     fn native_ready(&self, d: &Device) -> bool {
         d.profile().backend != "software-fake"
             && d.profile().transform.usable()
@@ -513,22 +595,14 @@ impl Service {
                 profile: None,
             };
             caps.keyboard_layout = Some("us-ansi".into());
-            caps.supported_keys.clear();
+            caps.supported_keys = vec!["enter".into()];
             caps.aoa_touch = Capability {
-                evidence: if d.profile().transform.verified {
-                    Evidence::Verified
-                } else {
-                    Evidence::Detected
-                },
-                reason: if d.profile().transform.verified {
-                    "Per-phone synthetic targets verified"
-                } else {
-                    "Generic wm-size/descriptor mapping; not physically verified"
-                }
-                .into(),
+                evidence: Evidence::Verified,
+                reason: "Per-phone synthetic targets verified".into(),
                 profile: Some(d.profile().descriptor.clone()),
             };
         }
+        self.apply_ocr(&mut caps);
         caps
     }
     fn backend_kind(&self) -> BackendKind {
@@ -597,10 +671,8 @@ impl Service {
                     frames: FrameCache::new(self.limits.clone())?,
                     high_water: 0,
                     records: VecDeque::new(),
-                    media: HashMap::new(),
-                    media_reserved: HashMap::new(),
+                    media: VecDeque::new(),
                 }),
-                media_gate: std::sync::Condvar::new(),
             }),
         );
         Ok(())
@@ -657,10 +729,8 @@ impl Service {
                     frames: FrameCache::new(self.limits.clone())?,
                     high_water: 0,
                     records: VecDeque::new(),
-                    media: HashMap::new(),
-                    media_reserved: HashMap::new(),
+                    media: VecDeque::new(),
                 }),
-                media_gate: std::sync::Condvar::new(),
             }),
         );
         Ok(())
@@ -730,10 +800,8 @@ impl Service {
                     frames: FrameCache::new(self.limits.clone())?,
                     high_water: 0,
                     records: VecDeque::new(),
-                    media: HashMap::new(),
-                    media_reserved: HashMap::new(),
+                    media: VecDeque::new(),
                 }),
-                media_gate: std::sync::Condvar::new(),
             }),
         );
         Ok(())
@@ -847,13 +915,17 @@ impl Service {
                     &Cancel::default(),
                 )
                 .await?;
-            if routes.len() != 1 || routes[0].device_id != *id {
+            let mut matches = routes.iter().filter(|route| route.device_id == *id);
+            let Some(route) = matches.next() else {
+                return Err(ErrorCode::DeviceDisconnected);
+            };
+            if matches.next().is_some() {
                 return Err(ErrorCode::DeviceIdentityAmbiguous);
             }
-            (routes[0].clone(), phone.identities())
+            (route.clone(), phone.identities())
         };
         let resolved = identities.lock().unwrap().resolve(&route)?;
-        let adb = Self::software_adb().ok_or(ErrorCode::BackendUnavailable)?;
+        let adb = crate::adb::Adb::configured()?;
         let build = adb
             .build_identity(&resolved.target(), CancellationToken::new())
             .await?;
@@ -946,11 +1018,7 @@ impl Service {
     /// Direct embedding starts a new operation; IPC must use handle_until with
     /// the original exchange deadline, including time spent reading the request.
     pub async fn handle(self: &Arc<Self>, request: Request) -> Response {
-        let cap = if request.call.is_app_launch() {
-            APP_LAUNCH_TIMEOUT_MS
-        } else {
-            self.limits.operation_ms
-        };
+        let cap = request.call.budget_ms(self.limits.operation_ms);
         let deadline = Instant::now() + Duration::from_millis(cap);
         self.handle_until(request, deadline).await
     }
@@ -964,19 +1032,7 @@ impl Service {
         } else if request.request_id.is_empty()
             || request.request_id.len() > 128
             || request.deadline_ms == 0
-            || request.deadline_ms
-                > if request.call.is_app_launch() {
-                    APP_LAUNCH_TIMEOUT_MS
-                } else if matches!(request.call, Call::Calibrate { .. }) {
-                    60_000
-                } else if matches!(
-                    request.call,
-                    Call::Screenshot { .. } | Call::Elements { .. }
-                ) {
-                    10_000
-                } else {
-                    self.limits.operation_ms
-                }
+            || request.deadline_ms > request.call.budget_ms(self.limits.operation_ms)
         {
             Err(ErrorCode::InvalidRequest)
         } else {
@@ -1021,11 +1077,13 @@ impl Service {
                 error: ApiError {
                     code,
                     phase: format!("service/{}", request.call.method()),
-                    recovery: if matches!(request.call, Call::Calibrate { .. }) {
+                    recovery: if code == ErrorCode::DeviceUnknown {
+                        "Refresh the device list and select the exact connected device.".into()
+                    } else if matches!(request.call, Call::Calibrate { .. }) {
                         match code {
-                            ErrorCode::MappingUnverified => "Open http://127.0.0.1:18764/ on the unlocked phone. Refresh once, leave target 1 untouched, then run setup again. If a target was missed, stop and inspect; do not guess calibration numbers.",
-                            ErrorCode::DeviceDisconnected | ErrorCode::BackendUnavailable => "Connect one unlocked phone, enable USB debugging and authorize this host. Set CORDGEIST_ADB to your installed adb path, then run setup again. Run doctor --adb /absolute/path/to/adb for connection diagnostics.",
-                            ErrorCode::DeviceIdentityAmbiguous => "Connect only the phone you intend to control, using USB debugging (not a network ADB attachment), then run setup again.",
+                            ErrorCode::MappingUnverified => "Open http://127.0.0.1:18764/ on the unlocked phone. Refresh once, leave target 1 untouched, then run setup calibrate --probe. If a target was missed, stop and inspect; do not guess calibration numbers.",
+                            ErrorCode::DeviceDisconnected | ErrorCode::BackendUnavailable => "Connect one unlocked phone, enable USB debugging and authorize this host. Set CORDGEIST_ADB to your installed adb path, then run setup calibrate --probe. Run doctor --adb /absolute/path/to/adb for connection diagnostics.",
+                            ErrorCode::DeviceIdentityAmbiguous => "Connect only the phone you intend to control, using USB debugging (not a network ADB attachment), then run setup calibrate --probe.",
                             ErrorCode::Leased => "Another client owns this phone. Ask that client to release it before setup.",
                             ErrorCode::MetadataUnsupported | ErrorCode::GeometryChanged => "Use the primary display in portrait. This phone's current display/input evidence could not be validated; keep normal input disabled and inspect doctor diagnostics. No guessed mapping is allowed.",
                             ErrorCode::NativeCleanupPending => "Cleanup is not confirmed. Stop control, reconnect the phone deliberately and restart the daemon before setup.",
@@ -1054,14 +1112,6 @@ impl Service {
             outcome,
         }
     }
-    fn software_adb() -> Option<crate::adb::Adb> {
-        let path = crate::adb::configured_path()?;
-        let port = std::env::var("CORDGEIST_ADB_PORT")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(5037);
-        crate::adb::Adb::new(path, port).ok()
-    }
     async fn dispatch(
         self: &Arc<Self>,
         call: Call,
@@ -1086,6 +1136,8 @@ impl Service {
                     | Call::Hold { .. }
                     | Call::Type { .. }
                     | Call::Key { .. }
+                    | Call::Drag { .. }
+                    | Call::DoubleTap { .. }
             )
         {
             return Err(ErrorCode::BackendUnavailable);
@@ -1093,75 +1145,48 @@ impl Service {
         match call {
             Call::Elements { auth } => {
                 self.confirm_phone().await?;
+                Ok(R::Elements(self.observe_elements(&auth, deadline).await?))
+            }
+            Call::Viewport { auth } => {
+                self.confirm_phone().await?;
                 let d = self.owner(&auth)?;
                 self.leases.refresh(&auth)?;
-                let _permit = d
-                    .capture_capacity
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| ErrorCode::QueueFull)?;
-                let captured = self.clock.now_ms();
                 let route = d.identities.lock().unwrap().resolve(&d.route)?;
                 let cancel = CancellationToken::new();
                 let _cancel = CancelCapture(cancel.clone());
-                let observed = tokio::time::timeout_at(
+                let (display, rotation) = tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
-                    d.capture.elements(route, cancel),
+                    d.capture.viewport(route, cancel),
                 )
                 .await
                 .map_err(|_| ErrorCode::ProcessTimeout)??;
-                self.confirm_phone().await?;
-                self.leases.refresh(&auth)?;
+                let profile = d.profile();
                 self.observe_geometry(
                     &d,
                     &auth,
-                    (&observed.build, &observed.descriptor, &observed.backend),
-                    observed.display,
-                    observed.rotation,
+                    (&profile.build, &profile.descriptor, &profile.backend),
+                    display,
+                    rotation,
                 )?;
-                let frame = Frame {
-                    id: FrameId(random()?),
-                    provenance: Provenance {
-                        boot_id: auth.boot_id.clone(),
-                        device_id: auth.device_id.clone(),
-                        lease_id: auth.lease_id.clone(),
-                        attachment: auth.attachment,
-                        fence: auth.fence,
-                        geometry: d.profile().geometry,
-                        mapping: d.profile().mapping,
-                    },
-                    captured_ms: captured,
-                    image: observed.display,
-                    display: observed.display,
-                    rotation: observed.rotation,
-                    display_id: 0,
-                    coordinate_space: CoordinateSpace::ScreenPixels,
-                };
-                let prepared = crate::frames::PreparedFrame::geometry(
-                    frame.clone(),
-                    d.profile().transform.clone(),
-                    self.clock.now_ms(),
-                )?;
-                d.state
-                    .lock()
-                    .unwrap()
-                    .frames
-                    .insert_prepared(prepared, self.clock.now_ms())?;
-                self.leases.publish_observation(
-                    &d.token,
-                    &auth,
-                    frame.clone(),
-                    d.profile().transform.clone(),
-                )?;
-                Ok(R::Elements(ElementsResult {
-                    frame,
-                    elements: observed.elements,
-                    warnings: if d.profile().backend == "software-fake" {
-                        vec!["SOFTWARE FAKE UI DATA; not hardware evidence".into()]
-                    } else {
-                        crate::geometry::rotation_warnings(d.profile().rotation)
-                    },
-                }))
+                self.confirm_phone().await?;
+                Ok(R::Viewport(ViewportResult { display, rotation }))
+            }
+            Call::ForegroundApp { auth } => {
+                self.confirm_phone().await?;
+                let d = self.owner(&auth)?;
+                self.leases.refresh(&auth)?;
+                let route = d.identities.lock().unwrap().resolve(&d.route)?;
+                let cancel = CancellationToken::new();
+                let _cancel = CancelCapture(cancel.clone());
+                let package = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    d.capture.foreground_app(route, cancel),
+                )
+                .await
+                .map_err(|_| ErrorCode::ProcessTimeout)??
+                .ok_or(ErrorCode::MetadataUnsupported)?;
+                self.confirm_phone().await?;
+                Ok(R::ForegroundApp(ForegroundAppResult { package }))
             }
             Call::Apps { auth } => {
                 self.confirm_phone().await?;
@@ -1227,7 +1252,6 @@ impl Service {
                 .map_err(|_| ErrorCode::ProcessTimeout)
                 .and_then(|r| r);
                 let already_verified = d.profile().transform.verified;
-                let parser_failed = evidence.is_err();
                 let evidence = match evidence {
                     Ok(evidence) if probe => self
                         .probe_targets(&grant.auth, deadline)
@@ -1243,20 +1267,7 @@ impl Service {
                 if cleanup(status, false) != Cleanup::Neutral {
                     return Err(ErrorCode::NativeCleanupPending);
                 }
-                let evidence = match evidence {
-                    Ok(evidence) => evidence,
-                    Err(ErrorCode::MetadataUnsupported | ErrorCode::MappingUnverified)
-                        if parser_failed && d.profile().transform.generic_screen.is_some() =>
-                    {
-                        #[cfg(all(target_os = "linux", feature = "native-aoa"))]
-                        self.rearm_native(&device, deadline, true).await?;
-                        return Ok(R::Calibrate(CalibrationResult { display: d.profile().display,
-                            maximum_x: d.profile().transform.max_x, maximum_y: d.profile().transform.max_y,
-                            verified: already_verified,
-                            recovery: "Warning: optional input-mapper parser unavailable; generic geometry remains enabled, not calibration-verified.".into() }));
-                    }
-                    Err(code) => return Err(code),
-                };
+                let evidence = evidence?;
                 if probe && !already_verified {
                     let root = self
                         .media_root
@@ -1284,7 +1295,7 @@ impl Service {
                         "Profile validated. Ready for control; acquire the phone when needed."
                             .into()
                     } else {
-                        "Open http://127.0.0.1:18764/ on the unlocked phone, leave the first magenta target untouched, then run setup again. Normal input remains disabled.".into()
+                        "Open http://127.0.0.1:18764/ on the unlocked phone, leave the first magenta target untouched, then run setup calibrate --probe. Normal input remains disabled.".into()
                     },
                 }))
             }
@@ -1296,7 +1307,7 @@ impl Service {
                     .values()
                     .find(|d| self.native_ready(d))
                     .map(|d| self.current_capabilities(d))
-                    .unwrap_or_else(capabilities);
+                    .unwrap_or_else(|| self.unbound_capabilities());
                 drop(devices);
                 Ok(R::Status(StatusResult {
                     software_version: env!("CARGO_PKG_VERSION").into(),
@@ -1329,13 +1340,13 @@ impl Service {
                         recovery: if ready.is_some() {
                             "Exact native phone and usable mapping; session ready or cleanly released and rearmable. Availability is not delivery or calibration verification.".into()
                         } else {
-                            "Native readiness unavailable. Check connection, current geometry and cleanup diagnostics; generic setup does not require calibration.".into()
+                            "Native readiness unavailable. Check connection, current geometry and cleanup diagnostics; run setup test-area and setup calibrate before explicit target verification.".into()
                         },
                     }],
                     capabilities: ready
                         .as_ref()
                         .map(|d| self.current_capabilities(d))
-                        .unwrap_or_else(capabilities),
+                        .unwrap_or_else(|| self.unbound_capabilities()),
                 }))
             }
             Call::List => {
@@ -1350,7 +1361,9 @@ impl Service {
                             DeviceSummary {
                                 device_id: id.clone(),
                                 attachment: d.route.attachment,
-                                health: if self.native_ready(d) {
+                                health: if s.leased {
+                                    DeviceHealth::Leased
+                                } else if self.native_ready(d) {
                                     DeviceHealth::Ready
                                 } else if s.fenced
                                     && (s.session.cleanup_error.is_some()
@@ -1407,7 +1420,8 @@ impl Service {
                 label,
                 idle_ttl_s,
             } => {
-                if reason.is_empty()
+                if device.0.trim().is_empty()
+                    || reason.is_empty()
                     || reason.len() > 256
                     || label.as_ref().is_some_and(|v| v.len() > 128)
                 {
@@ -1424,6 +1438,12 @@ impl Service {
                 {
                     return Err(ErrorCode::MappingUnverified);
                 }
+                {
+                    let devices = self.devices.lock().unwrap();
+                    if !devices.is_empty() && !devices.contains_key(&device) {
+                        return Err(ErrorCode::DeviceUnknown);
+                    }
+                }
                 #[cfg(feature = "fake")]
                 self.rearm_software(&device, deadline).await?;
                 #[cfg(all(target_os = "linux", feature = "native-aoa"))]
@@ -1436,6 +1456,7 @@ impl Service {
                 let mut state = d.state.lock().unwrap();
                 state.frames.clear();
                 state.records.clear();
+                state.media.clear();
                 state.high_water = 0;
                 Ok(R::Acquire(grant))
             }
@@ -1458,21 +1479,15 @@ impl Service {
             }
             Call::Revoke { device } => {
                 let selected = self.device(&device)?;
-                let fence = self.leases.authority_fence(&device)?;
-                let status = match self
+                let (fence, lease_id, status) = self
                     .leases
                     .revoke_worker(&device, &selected.token, self.budget(deadline)?)
-                    .await
-                {
-                    Ok(s) => s,
-                    Err(ErrorCode::NativeCleanupPending) => self.leases.status(&device)?.session,
-                    Err(e) => return Err(e),
-                };
+                    .await?;
                 selected.state.lock().unwrap().frames.clear();
                 Ok(R::Revoke(LeaseEndResult {
                     fence,
                     device_id: device,
-                    lease_id: None,
+                    lease_id,
                     cleanup: cleanup(status, false),
                 }))
             }
@@ -1483,7 +1498,7 @@ impl Service {
             } => {
                 self.confirm_phone().await?;
                 Ok(R::Screenshot(
-                    self.capture(&auth, longest_edge, settle_ms, deadline)
+                    self.capture(&auth, longest_edge, settle_ms, deadline, deadline)
                         .await?,
                 ))
             }
@@ -1539,7 +1554,87 @@ impl Service {
                     cleanup: self.device_cleanup(&auth.device_id),
                 }))
             }
-            Call::Text { .. } => Err(ErrorCode::OcrUnavailable),
+            Call::Text {
+                auth,
+                frame_id,
+                language,
+            } => {
+                self.confirm_phone().await?;
+                let d = self.owner(&auth)?;
+                self.leases.refresh(&auth)?;
+                let ocr = self
+                    .ocr
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or(ErrorCode::OcrUnavailable)?;
+                if !language.is_empty()
+                    && (language.len() > 32
+                        || !language
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+                {
+                    return Err(ErrorCode::InvalidRequest);
+                }
+                let (frame, png) = match &frame_id {
+                    Some(id) => {
+                        let state = d.state.lock().unwrap();
+                        let (frame, _, png) = state.frames.get(&auth, id, self.clock.now_ms())?;
+                        (frame.clone(), png.to_vec())
+                    }
+                    None => {
+                        let display = d.profile().display;
+                        let longest = display.width.max(display.height).clamp(2, 8192);
+                        let shot = self.capture(&auth, longest, 0, deadline, deadline).await?;
+                        let state = d.state.lock().unwrap();
+                        let (_, _, png) =
+                            state
+                                .frames
+                                .get(&auth, &shot.frame.id, self.clock.now_ms())?;
+                        (shot.frame, png.to_vec())
+                    }
+                };
+                if png.is_empty() {
+                    return Err(ErrorCode::CaptureUnavailable);
+                }
+                self.leases.refresh(&auth)?;
+                let deadline_ms = deadline
+                    .checked_duration_since(Instant::now())
+                    .map(|d| d.as_millis() as u64)
+                    .filter(|ms| *ms > 0)
+                    .ok_or(ErrorCode::ProcessTimeout)?;
+                let (engine, _) = ocr;
+                let cancel = Cancel::default();
+                let language = if language.is_empty() {
+                    "eng".to_owned()
+                } else {
+                    language
+                };
+                let lang = language.clone();
+                let run = tokio::task::spawn_blocking(move || {
+                    engine
+                        .lock()
+                        .unwrap()
+                        .recognize(png, lang, deadline_ms, &cancel)
+                });
+                let words = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), run)
+                    .await
+                    .map_err(|_| ErrorCode::ProcessTimeout)?
+                    .map_err(|_| ErrorCode::OcrUnavailable)??;
+                Ok(R::Text(TextResult {
+                    frame,
+                    language,
+                    words: words
+                        .into_iter()
+                        .map(|w| OcrWord {
+                            text: w.text,
+                            confidence: w.confidence,
+                            origin: w.origin,
+                            size: w.size,
+                        })
+                        .collect(),
+                }))
+            }
             Call::MediaPush {
                 auth,
                 seq,
@@ -1560,77 +1655,85 @@ impl Service {
                     .ok_or(ErrorCode::BackendUnavailable)?;
                 let prepared = crate::media::prepare_import(&source, kind, seq, &root)?
                     .bind_lease(&auth.lease_id, seq)?;
-                loop {
+                let (sender, mut receiver) = {
                     let mut state = device.state.lock().unwrap();
-                    if let Some(previous) = state.media.get(&seq.0) {
+                    if let Some(previous) = state.media.iter().find(|r| r.seq == seq) {
                         if previous.digest != prepared.digest || previous.kind != kind {
                             return Err(ErrorCode::SequenceMismatch);
                         }
-                        return Ok(R::MediaPush(previous.result.clone()));
-                    }
-                    if let Some(reserved) = state.media_reserved.get(&seq.0) {
-                        if reserved.digest != prepared.digest || reserved.kind != kind {
-                            return Err(ErrorCode::SequenceMismatch);
+                        (None, previous.result.clone())
+                    } else {
+                        if seq.0 <= state.high_water {
+                            return Err(ErrorCode::ReceiptExpired);
                         }
-                        let _waiting = device.media_gate.wait(state).unwrap();
-                        continue;
-                    }
-                    if seq.0 <= state.high_water {
-                        return Err(ErrorCode::ReceiptExpired);
-                    }
-                    state.media_reserved.insert(
-                        seq.0,
-                        Reservation {
+                        self.leases.refresh(&auth)?;
+                        self.budget(deadline)?;
+                        if state.media.len() >= self.limits.receipts {
+                            let index = state
+                                .media
+                                .iter()
+                                .position(|r| r.result.has_changed().is_err())
+                                .ok_or(ErrorCode::QueueFull)?;
+                            state.media.remove(index);
+                        }
+                        let (tx, rx) = watch::channel(None);
+                        state.high_water = seq.0;
+                        state.media.push_back(StoredMedia {
+                            seq,
                             digest: prepared.digest,
                             kind,
-                        },
-                    );
-                    break;
-                }
-                let _reservation = ClearReservation {
-                    state: &device.state,
-                    gate: &device.media_gate,
-                    seq: seq.0,
-                };
-                let imported = if device.profile().backend == "adb-observe" {
-                    let Some(adb) = Self::software_adb() else {
-                        return Err(ErrorCode::BackendUnavailable);
-                    };
-                    let target = device
-                        .identities
-                        .lock()
-                        .unwrap()
-                        .resolve(&device.route)?
-                        .target();
-                    crate::media::import_supervised(&adb, &target, &prepared, seq).await?
-                } else if let Some(adb) = Self::software_adb() {
-                    let target = device
-                        .identities
-                        .lock()
-                        .unwrap()
-                        .resolve(&device.route)?
-                        .target();
-                    crate::media::import_supervised(&adb, &target, &prepared, seq).await?
-                } else {
-                    crate::media::import_prepared_software(prepared, seq)?
-                };
-                let mut state = device.state.lock().unwrap();
-                if let Some(previous) = state.media.get(&seq.0) {
-                    if previous.digest != imported.digest || previous.kind != kind {
-                        return Err(ErrorCode::SequenceMismatch);
+                            result: rx.clone(),
+                        });
+                        (Some(tx), rx)
                     }
-                    return Ok(R::MediaPush(previous.result.clone()));
+                };
+                if let Some(sender) = sender {
+                    let imported = async {
+                        self.confirm_phone().await?;
+                        self.leases.refresh(&auth)?;
+                        self.budget(deadline)?;
+                        let target = device
+                            .identities
+                            .lock()
+                            .unwrap()
+                            .resolve(&device.route)?
+                            .target();
+                        match crate::adb::Adb::configured() {
+                            Ok(adb) => {
+                                crate::media::import_supervised(
+                                    &adb,
+                                    &target,
+                                    &prepared,
+                                    seq,
+                                    || {
+                                        self.budget(deadline)?;
+                                        self.leases.refresh(&auth)?;
+                                        device.identities.lock().unwrap().resolve(&device.route)?;
+                                        Ok(())
+                                    },
+                                )
+                                .await
+                            }
+                            #[cfg(any(test, feature = "fake"))]
+                            Err(ErrorCode::BackendUnavailable)
+                                if device.profile().backend == "software-fake" =>
+                            {
+                                crate::media::import_prepared_software(prepared, seq)
+                            }
+                            Err(code) => Err(code),
+                        }
+                    }
+                    .await
+                    .map(|import| import.result);
+                    sender.send_replace(Some(imported));
                 }
-                state.high_water = seq.0;
-                state.media.insert(
-                    seq.0,
-                    StoredMedia {
-                        result: imported.result.clone(),
-                        digest: imported.digest,
-                        kind,
-                    },
-                );
-                Ok(R::MediaPush(imported.result))
+                let result = receiver
+                    .wait_for(Option::is_some)
+                    .await
+                    .map_err(|_| ErrorCode::InputOutcomeUnknown)?
+                    .clone()
+                    .ok_or(ErrorCode::InputOutcomeUnknown)??;
+                Ok(R::MediaPush(result))
             }
             action => {
                 self.action(action, deadline, observe_after, coordinate_space)
@@ -1638,10 +1741,91 @@ impl Service {
             }
         }
     }
+    /// Raw element dump on the capture channel. Callers either publish the
+    /// geometry frame (`observe_elements`) or attach the rectangles to an
+    /// existing live frame (`observe_after`).
+    async fn elements_dump(
+        &self,
+        auth: &LeaseAuth,
+        deadline: Instant,
+    ) -> Result<ElementCapture, ErrorCode> {
+        let d = self.owner(auth)?;
+        self.leases.refresh(auth)?;
+        let _permit = d
+            .capture_capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ErrorCode::QueueFull)?;
+        let route = d.identities.lock().unwrap().resolve(&d.route)?;
+        let cancel = CancellationToken::new();
+        let _cancel = CancelCapture(cancel.clone());
+        let observed = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            d.capture.elements(route, cancel),
+        )
+        .await
+        .map_err(|_| ErrorCode::ProcessTimeout)??;
+        self.confirm_phone().await?;
+        self.leases.refresh(auth)?;
+        self.observe_geometry(
+            &d,
+            auth,
+            (&observed.build, &observed.descriptor, &observed.backend),
+            observed.display,
+            observed.rotation,
+        )?;
+        Ok(observed)
+    }
+    /// Element dump on the capture channel; publishes a ScreenPixels
+    /// geometry frame so its rectangles stay tappable.
+    async fn observe_elements(
+        &self,
+        auth: &LeaseAuth,
+        deadline: Instant,
+    ) -> Result<ElementsResult, ErrorCode> {
+        let d = self.owner(auth)?;
+        let captured = self.clock.now_ms();
+        let observed = self.elements_dump(auth, deadline).await?;
+        let frame = Frame {
+            id: FrameId(random()?),
+            provenance: Provenance {
+                boot_id: auth.boot_id.clone(),
+                device_id: auth.device_id.clone(),
+                lease_id: auth.lease_id.clone(),
+                attachment: auth.attachment,
+                fence: auth.fence,
+                geometry: d.profile().geometry,
+                mapping: d.profile().mapping,
+            },
+            captured_ms: captured,
+            image: observed.display,
+            display: observed.display,
+            rotation: observed.rotation,
+            display_id: 0,
+            coordinate_space: CoordinateSpace::ScreenPixels,
+        };
+        let prepared = crate::frames::PreparedFrame::geometry(
+            frame.clone(),
+            d.profile().transform.clone(),
+            self.clock.now_ms(),
+        )?;
+        d.state
+            .lock()
+            .unwrap()
+            .frames
+            .insert_prepared(prepared, self.clock.now_ms())?;
+        self.leases.publish_observation(
+            &d.token,
+            auth,
+            frame.clone(),
+            d.profile().transform.clone(),
+        )?;
+        Ok(observed.into_result(frame))
+    }
     async fn probe_targets(&self, auth: &LeaseAuth, deadline: Instant) -> Result<(), ErrorCode> {
         let d = self.owner(auth)?;
         for index in 0..3 {
-            let shot = self.capture(auth, 1280, 0, deadline).await?;
+            let shot = self.capture(auth, 1280, 0, deadline, deadline).await?;
             let png = {
                 let state = d.state.lock().unwrap();
                 state
@@ -1663,11 +1847,7 @@ impl Service {
             }
             self.confirm_phone().await?;
             let mapping = d.profile().transform;
-            let at = if mapping.generic_screen.is_some() {
-                mapping.map(shot.frame.image, point)?
-            } else {
-                mapping.place(shot.frame.image, point)?
-            };
+            let at = mapping.place(shot.frame.image, point)?;
             let input_deadline =
                 deadline.min(Instant::now() + Duration::from_millis(self.limits.operation_ms));
             let result = self
@@ -1687,7 +1867,7 @@ impl Service {
                 return Err(ErrorCode::InputOutcomeUnknown);
             }
         }
-        let shot = self.capture(auth, 1280, 0, deadline).await?;
+        let shot = self.capture(auth, 1280, 0, deadline, deadline).await?;
         let state = d.state.lock().unwrap();
         let png = state
             .frames
@@ -1742,16 +1922,22 @@ impl Service {
         }
         profile.validate(build, descriptor, backend, display, rotation)
     }
+    /// `reply_deadline` bounds when the caller can still receive the
+    /// result; a fallback after-image is only published while a reply can
+    /// still reach the client, so standalone timeouts never retire frames.
     async fn capture(
         &self,
         auth: &LeaseAuth,
         longest: u32,
         settle_ms: u32,
         deadline: Instant,
+        reply_deadline: Instant,
     ) -> Result<ScreenshotResult, ErrorCode> {
         self.confirm_phone().await?;
         let selected = self.owner(auth)?;
-        let result = self.capture_inner(auth, longest, settle_ms, deadline).await;
+        let result = self
+            .capture_inner(auth, longest, settle_ms, deadline, reply_deadline)
+            .await;
         if matches!(
             result,
             Err(ErrorCode::GeometryChanged
@@ -1768,6 +1954,7 @@ impl Service {
         longest: u32,
         settle_ms: u32,
         deadline: Instant,
+        reply_deadline: Instant,
     ) -> Result<ScreenshotResult, ErrorCode> {
         if !(2..=8192).contains(&longest) || settle_ms > 500 {
             return Err(ErrorCode::InvalidRequest);
@@ -1783,18 +1970,43 @@ impl Service {
         let capture_deadline = deadline;
         let mut previous = None;
         let mut settled = if settle_ms == 0 { None } else { Some(false) };
+        // While settling, the last fully processed sample is retained so a
+        // later sample's failure still yields the after-image already taken.
+        let mut last: Option<(crate::frames::PreparedFrame, Vec<u8>)> = None;
         loop {
             // Conservative capture-start age survives processing/executor delay.
             let captured_ms = self.clock.now_ms();
             let route = d.identities.lock().unwrap().resolve(&d.route)?;
             let cancellation = CancelCapture(CancellationToken::new());
             self.budget(capture_deadline)?;
-            let sample = tokio::time::timeout_at(
+            let sample = match tokio::time::timeout_at(
                 tokio::time::Instant::from_std(capture_deadline),
                 d.capture.capture(route, cancellation.0.clone()),
             )
             .await
-            .map_err(|_| ErrorCode::ProcessTimeout)??;
+            {
+                Ok(Ok(sample)) => sample,
+                result => {
+                    let code = match result {
+                        Ok(Err(code)) => code,
+                        Err(_) => ErrorCode::ProcessTimeout,
+                        Ok(Ok(_)) => unreachable!(),
+                    };
+                    // Geometry/identity failures must propagate so capture()
+                    // retires the worker's input authority. Only capture
+                    // backend failures and timeouts may serve the after-image.
+                    if !matches!(
+                        code,
+                        ErrorCode::GeometryChanged
+                            | ErrorCode::MappingUnverified
+                            | ErrorCode::DeviceIdentityAmbiguous
+                    ) && let Some((prepared, png)) = last.take()
+                    {
+                        return self.settle_fallback(&d, auth, prepared, &png, reply_deadline);
+                    }
+                    return Err(code);
+                }
+            };
             self.budget(deadline)?;
             self.confirm_phone().await?;
             self.leases.refresh(auth)?;
@@ -1913,7 +2125,79 @@ impl Service {
                 }
                 return Ok(result);
             }
+            if settle_ms > 0 {
+                last = Some((prepared, png_owned));
+            }
             tokio::time::sleep(Duration::from_millis(20).min(self.budget(deadline)?)).await;
+        }
+    }
+    /// Publish the retained settle sample so its frame stays tappable.
+    fn settle_fallback(
+        &self,
+        d: &Arc<Device>,
+        auth: &LeaseAuth,
+        prepared: crate::frames::PreparedFrame,
+        png: &[u8],
+        reply_deadline: Instant,
+    ) -> Result<ScreenshotResult, ErrorCode> {
+        // A late reply cannot reach the caller; leave its live frame alone.
+        self.budget(reply_deadline)?;
+        let frame = prepared.frame().clone();
+        // A viewport/geometry read since the sample may have retired its
+        // generation; republishing would arm stale touch geometry.
+        let profile = d.profile();
+        if frame.provenance.geometry != profile.geometry
+            || frame.provenance.mapping != profile.mapping
+        {
+            return Err(ErrorCode::GeometryChanged);
+        }
+        let result = ScreenshotResult {
+            warnings: crate::geometry::rotation_warnings(d.profile().rotation),
+            frame: frame.clone(),
+            image: PngImage {
+                mime_type: PngMime::Png,
+                base64: base64(png),
+            },
+            settled: Some(false),
+        };
+        let mut state = d.state.lock().unwrap();
+        state
+            .frames
+            .insert_prepared(prepared, self.clock.now_ms())?;
+        drop(state);
+        let published = d.profile().transform.clone();
+        if published.max_x != 0 {
+            self.leases
+                .publish_observation(&d.token, auth, frame, published)?;
+        }
+        Ok(result)
+    }
+    async fn wait_for_input(
+        &self,
+        ticket: crate::actor::Ticket,
+    ) -> crate::session_input::ReportResult {
+        let result = ticket.wait();
+        tokio::pin!(result);
+        let renew = async {
+            loop {
+                tokio::time::sleep(crate::identity::ROUTE_MAX_AGE / 2).await;
+                loop {
+                    match self.confirm_phone().await {
+                        Ok(()) => break,
+                        Err(ErrorCode::QueueFull) => {
+                            tokio::time::sleep(Duration::from_millis(100)).await
+                        }
+                        // Failed sampling invalidates the registry. The owner will
+                        // fence the next report and account for any partial input.
+                        Err(_) => return,
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            report = &mut result => report,
+            () = renew => result.await,
         }
     }
     async fn action(
@@ -1954,6 +2238,18 @@ impl Service {
                 seq,
                 frame_id,
                 ..
+            }
+            | Call::Drag {
+                auth,
+                seq,
+                frame_id,
+                ..
+            }
+            | Call::DoubleTap {
+                auth,
+                seq,
+                frame_id,
+                ..
             } => (auth.clone(), *seq, Some(frame_id.clone())),
             _ => return Err(ErrorCode::InvalidRequest),
         };
@@ -1966,7 +2262,7 @@ impl Service {
         if new_identity && d.profile().backend != "software-fake" {
             // Removing optional screenshots must not remove live geometry fencing.
             // This is read-only metadata, not a hidden capture or input fallback.
-            let adb = Self::software_adb().ok_or(ErrorCode::BackendUnavailable)?;
+            let adb = crate::adb::Adb::configured()?;
             let target = d.identities.lock().unwrap().resolve(&d.route)?.target();
             let cancel = CancellationToken::new();
             let _cancel = CancelCapture(cancel.clone());
@@ -1988,13 +2284,15 @@ impl Service {
         let mut resolved_android = None;
         if new_identity
             && d.profile().backend != "software-fake"
-            && let Call::Android {
-                command: AndroidCommand::LaunchApp { package },
-                ..
-            } = &call
+            && let Call::Android { command, .. } = &call
+            && let Some(package) = match command {
+                AndroidCommand::LaunchApp { package }
+                | AndroidCommand::TerminateApp { package } => Some(package),
+                _ => None,
+            }
             && (!package.contains('.') || !valid_package(package))
         {
-            let adb = Self::software_adb().ok_or(ErrorCode::BackendUnavailable)?;
+            let adb = crate::adb::Adb::configured()?;
             let target = d.identities.lock().unwrap().resolve(&d.route)?.target();
             let cancel = CancellationToken::new();
             let _cancel = CancelCapture(cancel.clone());
@@ -2010,7 +2308,10 @@ impl Service {
             self.confirm_phone().await?;
             self.owner(&auth)?;
             self.budget(deadline)?;
-            resolved_android = Some(AndroidCommand::LaunchApp { package });
+            resolved_android = Some(match command {
+                AndroidCommand::LaunchApp { .. } => AndroidCommand::LaunchApp { package },
+                _ => AndroidCommand::TerminateApp { package },
+            });
         }
         let mut hasher = blake3::Hasher::new_keyed(&self.key);
         serde_json::to_writer(&mut hasher, &(&call, observe_after, coordinate_space))
@@ -2113,8 +2414,27 @@ impl Service {
                                 Transition::Text(text)
                             }
                         }
+                        Call::Drag {
+                            from,
+                            to,
+                            dwell_ms,
+                            duration_ms,
+                            ..
+                        } => Transition::Gesture(crate::gesture::Gesture::Drag {
+                            from: map(*from)?,
+                            to: map(*to)?,
+                            dwell: Duration::from_millis(u64::from(*dwell_ms)),
+                            duration: Duration::from_millis(u64::from(*duration_ms)),
+                        }),
+                        Call::DoubleTap { point, .. } => {
+                            Transition::Gesture(crate::gesture::Gesture::DoubleTap {
+                                at: map(*point)?,
+                                tap: Duration::from_millis(40),
+                                gap: Duration::from_millis(80),
+                            })
+                        }
                         Call::Key { key, .. } => {
-                            if d.profile().backend != "software-fake" {
+                            if key != "enter" && d.profile().backend != "software-fake" {
                                 return Err(ErrorCode::UnsupportedKey);
                             }
                             let usage = match key.as_str() {
@@ -2184,28 +2504,23 @@ impl Service {
                 let auth = auth.clone();
                 let started = self.clock.now_ms();
                 let d = d.clone();
+                let typing = matches!(call, Call::Type { .. });
                 let transport = if matches!(call, Call::Android { .. }) {
                     if d.profile().backend == "software-fake" {
                         "FAKE-software-only/adb"
                     } else {
                         "adb"
                     }
-                } else if matches!(call, Call::Type { submit: true, .. }) {
-                    if d.profile().backend == "software-fake" {
-                        "FAKE-software-only/aoa-hid+adb"
-                    } else {
-                        "aoa-hid+adb"
-                    }
                 } else if d.profile().backend == "software-fake" {
                     "FAKE-software-only/aoa-tracked-session"
                 } else {
                     "aoa-hid/aoa-tracked-session"
                 };
-                let mut completion=Completion {sender:tx,service:service.clone(),device:d.clone(),execution,cancel:cancel.clone(),fallback:Some(ActionResult{warnings:crate::geometry::rotation_warnings(d.profile().rotation),receipt:Receipt{action_id:id.clone(),seq,transport:transport.into(),started_ms:started,finished_ms:started,input_status:InputStatus::Unknown,observation_status:ObservationStatus::Failed,cleanup:Cleanup::Pending,cancelled:false,retry_guidance:"Worker completion lost; inspect cleanup and never replay with a fresh sequence.".into()},observation:None})};
+                let mut completion=Completion {sender:tx,service:service.clone(),device:d.clone(),execution,cancel:cancel.clone(),fallback:Some(ActionResult{warnings:crate::geometry::rotation_warnings(d.profile().rotation),receipt:Receipt{action_id:id.clone(),seq,transport:transport.into(),started_ms:started,finished_ms:started,input_status:InputStatus::Unknown,observation_status:ObservationStatus::Failed,cleanup:Cleanup::Pending,cancelled:false,retry_guidance:"Worker completion lost; inspect cleanup and never replay with a fresh sequence.".into()},observation:None,elements:None})};
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _device_permit = device_permit;
-                    let result = ticket.wait().await;
+                    let result = service.wait_for_input(ticket).await;
                     let input_status = match result.delivery {
                         Delivery::NotSent => InputStatus::NotSent,
                         Delivery::Sent => InputStatus::Sent,
@@ -2218,9 +2533,34 @@ impl Service {
                         .checked_sub(Duration::from_millis(100))
                         .unwrap_or(deadline);
                     let mut captured = if observe_after {
-                        service.capture(&auth, 1280, 0, observation_deadline).await
+                        service
+                            .capture(&auth, 1280, 250, observation_deadline, deadline)
+                            .await
                     } else {
                         Err(ErrorCode::CaptureUnavailable)
+                    };
+                    // Post-action elements are best-effort: a dump failure
+                    // must never invalidate a captured screenshot or receipt.
+                    // The dump does NOT publish its own frame: the screenshot's
+                    // frame stays the single live observation token, and the
+                    // rectangles pair with it (same screen-pixel space).
+                    let elements = if let (true, Ok(shot)) = (observe_after, captured.as_ref()) {
+                        service
+                            .elements_dump(&auth, observation_deadline)
+                            .await
+                            .ok()
+                            .map(|observed| {
+                                // Rectangles are screen pixels; describe them
+                                // with the live frame's id in that space so
+                                // element taps resolve against real geometry.
+                                let mut frame = shot.frame.clone();
+                                frame.coordinate_space = CoordinateSpace::ScreenPixels;
+                                frame.image = observed.display;
+                                frame.display = observed.display;
+                                observed.into_result(frame)
+                            })
+                    } else {
+                        None
                     };
                     // Image-bearing receipts share the configured retained-image
                     // budget; metadata receipts/high-water marks remain intact.
@@ -2256,6 +2596,9 @@ impl Service {
                         warnings: {
                             let mut warnings =
                                 crate::geometry::rotation_warnings(d.profile().rotation);
+                            if typing && input_status != InputStatus::NotSent {
+                                warnings.push("Field contents unverified. Check focus and the resulting text locally before continuing. Never replay automatically.".into());
+                            }
                             if let Some(error) = result.error {
                                 warnings.push(error.reason());
                             }
@@ -2274,10 +2617,14 @@ impl Service {
                                 || result
                                     .error
                                     .is_some_and(|e| e.code == ErrorCode::ProcessCancelled),
-                            retry_guidance:
-                                "Inspect this receipt; never replay with a new sequence.".into(),
+                            retry_guidance: if typing && input_status != InputStatus::NotSent {
+                                "Text may still be arriving. Verify stable field contents locally before continuing. Never replay automatically.".into()
+                            } else {
+                                "Inspect this receipt; never replay with a new sequence.".into()
+                            },
                         },
                         observation: captured.ok(),
+                        elements,
                     };
                     completion.finish(action);
                     drop(state);
@@ -2302,6 +2649,8 @@ impl Service {
             Call::Swipe { .. } => OperationResult::Swipe(final_action),
             Call::Type { .. } => OperationResult::Type(final_action),
             Call::Key { .. } => OperationResult::Key(final_action),
+            Call::Drag { .. } => OperationResult::Drag(final_action),
+            Call::DoubleTap { .. } => OperationResult::DoubleTap(final_action),
             _ => unreachable!(),
         })
     }

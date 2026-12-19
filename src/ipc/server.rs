@@ -1,10 +1,10 @@
 //! Software-only local lifecycle. No backend, leases or native handles are wired.
 use super::{
     endpoint::Endpoint,
-    framing::{self, MESSAGE_TIMEOUT, SCREENSHOT_TIMEOUT},
+    framing::{self, MESSAGE_TIMEOUT},
 };
 use crate::api::{
-    ApiError, BootId, Call, ErrorCode, ProtocolVersion, Request, Response, ResponseOutcome,
+    ApiError, BootId, ErrorCode, ProtocolVersion, Request, Response, ResponseOutcome,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -65,11 +65,13 @@ impl Server {
     /// The dispatcher shares the endpoint boot identity and owns no socket or
     /// native handles. Default bind remains honestly unavailable.
     pub fn bind_dispatcher(parent: &Path, dispatcher: Arc<dyn Dispatcher>) -> io::Result<Self> {
-        let mut server = Self::bind(parent)?;
-        server.boot = dispatcher.boot_id().clone();
-        server.stop.1 = Some(dispatcher.clone());
-        server.dispatcher = Some(dispatcher);
-        Ok(server)
+        Ok(Self::bind(parent)?.with_dispatcher(dispatcher))
+    }
+    pub(crate) fn with_dispatcher(mut self, dispatcher: Arc<dyn Dispatcher>) -> Self {
+        self.boot = dispatcher.boot_id().clone();
+        self.stop.1 = Some(dispatcher.clone());
+        self.dispatcher = Some(dispatcher);
+        self
     }
     pub fn stop_handle(&self) -> Stop {
         self.stop.clone()
@@ -159,7 +161,8 @@ fn serve(
     boot: BootId,
     dispatcher: Option<Arc<dyn Dispatcher>>,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + MESSAGE_TIMEOUT;
+    let started = Instant::now();
+    let deadline = started + MESSAGE_TIMEOUT;
     let hello: Hello = framing::receive(&mut stream, deadline)?;
     framing::send(
         &mut stream,
@@ -182,18 +185,12 @@ fn serve(
         && request.deadline_ms > 0
         && let Some(dispatcher) = dispatcher
     {
-        let response_deadline = if request.call.is_app_launch() {
-            Instant::now()
-                + Duration::from_millis(crate::api::APP_LAUNCH_TIMEOUT_MS.min(request.deadline_ms))
-        } else if matches!(request.call, Call::Calibrate { .. }) {
-            Instant::now()
-                + super::framing::CALIBRATION_TIMEOUT
-                    .min(Duration::from_millis(request.deadline_ms))
-        } else if matches!(
-            request.call,
-            Call::Screenshot { .. } | Call::Elements { .. }
-        ) {
-            Instant::now() + SCREENSHOT_TIMEOUT.min(Duration::from_millis(request.deadline_ms))
+        let cap = Duration::from_millis(request.call.budget_ms(crate::api::DEFAULT_OPERATION_MS));
+        let response_deadline = if cap > MESSAGE_TIMEOUT {
+            (started + cap).min(
+                Instant::now()
+                    + Duration::from_millis(request.deadline_ms.min(cap.as_millis() as u64)),
+            )
         } else {
             deadline
         };

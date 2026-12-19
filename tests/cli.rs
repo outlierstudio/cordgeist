@@ -125,3 +125,86 @@ else:
     }
     assert_eq!(value["hardwareVerified"], false);
 }
+
+#[test]
+fn invalid_adb_port_never_falls_back_to_default_server() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cordgeist"))
+        .env("CORDGEIST_ADB_PORT", "invalid")
+        .env("CORDGEIST_ADB", "/definitely/missing/adb")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("invalid-request"));
+}
+
+#[test]
+fn relay_refuses_missing_separation_before_bind() {
+    for (agent, client) in [("", "fixture"), ("fixture", "fixture"), ("fixture", " ")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cordgeist"))
+            .env("CORDGEIST_RELAY_AGENT_TOKEN", agent)
+            .env("CORDGEIST_RELAY_CLIENT_TOKEN", client)
+            .args(["relay", "--bind", "invalid"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("distinct"));
+    }
+}
+
+#[test]
+fn setup_returns_daemon_diagnostics_instead_of_silently_rejecting_its_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("private");
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cordgeist"));
+        command
+            .env("CORDGEIST_ADB", "/definitely/missing/adb")
+            .arg("--runtime")
+            .arg(&runtime)
+            .arg("--json");
+        command
+    };
+    let out = command().arg("setup").output().unwrap();
+    assert!(
+        command()
+            .args(["daemon", "stop"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["outcome"]["result"]["method"], "system.doctor");
+    assert_ne!(
+        result["outcome"]["result"]["value"]["checks"][0]["code"],
+        "phone-ready"
+    );
+}
+
+#[test]
+fn runtime_validation_never_chmods_a_link_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("outside");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let link = root.path().join("runtime");
+    symlink(&target, &link).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cordgeist"))
+        .arg("--runtime")
+        .arg(link)
+        .args(["--json", "daemon", "stop"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["code"], "cli-error");
+    assert_eq!(value["kind"], "unsafe-path");
+    assert!(!value.to_string().contains("outside"));
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+}

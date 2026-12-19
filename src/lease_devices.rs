@@ -335,12 +335,6 @@ impl LeaseDevices {
 }
 
 impl LeaseDevices {
-    pub(crate) fn authority_fence(&self, device: &DeviceId) -> Result<Fence, ErrorCode> {
-        self.actor(device)?.authority_fence()
-    }
-}
-
-impl LeaseDevices {
     pub(crate) fn receipt_owner_worker(
         &self,
         auth: &LeaseAuth,
@@ -358,13 +352,18 @@ impl LeaseDevices {
         device: &DeviceId,
         token: &crate::actor::WorkerToken,
         budget: Duration,
-    ) -> Result<crate::session::Status, ErrorCode> {
+    ) -> Result<(Fence, Option<LeaseId>, crate::session::Status), ErrorCode> {
         valid_wait(budget)?;
         let actor = self.actor(device)?;
         if !actor.worker_matches(token) {
             return Err(ErrorCode::LeaseInvalid);
         }
-        actor.terminate(crate::actor::TerminationReason::Revoked);
-        actor.shutdown(budget).await
+        let (fence, lease_id) = actor.revoke_current()?;
+        let status = match actor.shutdown(budget).await {
+            Ok(status) => status,
+            Err(ErrorCode::NativeCleanupPending) => actor.status().session,
+            Err(code) => return Err(code),
+        };
+        Ok((fence, lease_id, status))
     }
 }

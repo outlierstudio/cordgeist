@@ -79,21 +79,19 @@ pub fn run(parent: &Path) -> io::Result<()> {
         .enable_io()
         .build()?;
     let clock = Arc::new(Wall(Instant::now()));
-    let (service, phone) = runtime.block_on(start_service(parent, clock, selected.is_some()))?;
+    let (server, (service, phone)) = initialize(parent, || {
+        runtime.block_on(start_service(parent, clock, selected.is_some()))
+    })?;
     let hold = software_hold(selected.is_some());
-    let server = Server::bind_dispatcher(
-        parent,
-        Arc::new(HeldDispatch {
-            inner: ServiceDispatcher {
-                service,
-                runtime: runtime.handle().clone(),
-            },
-            hold,
-        }),
-    )?;
+    let server = server.with_dispatcher(Arc::new(HeldDispatch {
+        inner: ServiceDispatcher {
+            service,
+            runtime: runtime.handle().clone(),
+        },
+        hold,
+    }));
     let stop = server.stop_handle();
     let flag = parent.join("cordgeist").join("stop");
-    let _ = std::fs::remove_file(&flag);
     let watch = flag.clone();
     let polling = Arc::new(AtomicBool::new(true));
     let polling_stop = polling.clone();
@@ -157,18 +155,7 @@ async fn arm_phone(
         service.record_discovery(Err(code));
         Ok((service, Hold::Empty))
     };
-    let Some(adb_path) = crate::adb::configured_path() else {
-        return failed(
-            clock,
-            fallback_boot,
-            crate::api::ErrorCode::BackendUnavailable,
-        );
-    };
-    let port = std::env::var("CORDGEIST_ADB_PORT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(5037);
-    let adb = match crate::adb::Adb::new(adb_path, port) {
+    let adb = match crate::adb::Adb::configured() {
         Ok(adb) => adb,
         Err(code) => return failed(clock, fallback_boot, code),
     };
@@ -190,16 +177,22 @@ async fn arm_phone(
     }
 }
 #[cfg(feature = "native-aoa")]
-struct ObservedPhone {
+#[cfg(feature = "native-aoa")]
+struct ObservedPhones {
     discovery: crate::discovery_service::DiscoveryService<crate::adb::Adb>,
-    route: crate::identity::RouteRef,
     capture: crate::adb::Adb,
+    phones: Vec<Result<PhoneObservation, ErrorCode>>,
+}
+#[cfg(feature = "native-aoa")]
+struct PhoneObservation {
+    route: crate::identity::RouteRef,
+    resolved: crate::identity::ResolvedRoute,
     build: String,
     display: crate::api::Size,
     rotation: crate::api::Rotation,
 }
 #[cfg(feature = "native-aoa")]
-async fn observe_native(parent: &Path, adb: crate::adb::Adb) -> Result<ObservedPhone, ErrorCode> {
+async fn observe_native(parent: &Path, adb: crate::adb::Adb) -> Result<ObservedPhones, ErrorCode> {
     let pairings = parent.join("pairings");
     std::fs::create_dir_all(&pairings).map_err(|_| ErrorCode::BackendUnavailable)?;
     #[cfg(unix)]
@@ -216,207 +209,279 @@ async fn observe_native(parent: &Path, adb: crate::adb::Adb) -> Result<ObservedP
     let refreshed = discovery
         .refresh(Duration::from_secs(5), &crate::backend::Cancel::default())
         .await;
-    let route = match refreshed {
-        Ok(routes) => {
-            let kind = if routes.len() == 1 {
-                discovery.resolve(&routes[0])?.kind()
-            } else {
-                crate::discovery::DiscoveryKind::Native
-            };
-            crate::discovery::exact_native(routes.len(), kind)?;
-            routes
-                .into_iter()
-                .next()
-                .ok_or(ErrorCode::DeviceDisconnected)?
+    let routes = match refreshed {
+        Ok(routes) if !routes.is_empty() => routes,
+        Ok(_) => {
+            let _ = discovery.shutdown(Duration::from_secs(2)).await;
+            return Err(ErrorCode::DeviceDisconnected);
         }
         Err(code) => {
             let _ = discovery.shutdown(Duration::from_secs(2)).await;
             return Err(code);
         }
     };
-    let resolved = match discovery.resolve(&route) {
-        Ok(resolved) => resolved,
-        Err(code) => {
-            let _ = discovery.shutdown(Duration::from_secs(2)).await;
-            return Err(code);
+    // Every route is read independently; a phone that fails identity or
+    // viewport evidence is skipped, never silently installed.
+    let mut phones = Vec::with_capacity(routes.len());
+    for route in routes {
+        let resolved = match discovery.resolve(&route) {
+            Ok(resolved) => resolved,
+            Err(code) => {
+                phones.push(Err(code));
+                continue;
+            }
+        };
+        if resolved.kind() != crate::discovery::DiscoveryKind::Native {
+            phones.push(Err(ErrorCode::BackendUnavailable));
+            continue;
         }
-    };
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let build = match capture
-        .build_identity(&resolved.target(), cancel.clone())
-        .await
-    {
-        Ok(build) => build,
-        Err(code) => {
-            let _ = discovery.shutdown(Duration::from_secs(2)).await;
-            return Err(code);
-        }
-    };
-    let viewport = match capture.viewport(&resolved.target(), cancel).await {
-        Ok(viewport) => viewport,
-        Err(code) => {
-            let _ = discovery.shutdown(Duration::from_secs(2)).await;
-            return Err(code);
-        }
-    };
-    let route = match discovery
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let build = match capture
+            .build_identity(&resolved.target(), cancel.clone())
+            .await
+        {
+            Ok(build) => build,
+            Err(code) => {
+                phones.push(Err(code));
+                continue;
+            }
+        };
+        let viewport = match capture.viewport(&resolved.target(), cancel).await {
+            Ok(viewport) => viewport,
+            Err(code) => {
+                phones.push(Err(code));
+                continue;
+            }
+        };
+        phones.push(Ok(PhoneObservation {
+            route,
+            resolved,
+            build,
+            display: viewport.logical,
+            rotation: viewport.rotation,
+        }));
+    }
+    // Routes re-read after the evidence pass; only phones identical across
+    // both snapshots install. Moved or vanished routes stay out.
+    let stable = match discovery
         .refresh(Duration::from_secs(3), &crate::backend::Cancel::default())
         .await
     {
-        Ok(routes) => {
-            let kind = if routes.len() == 1 {
-                match discovery.resolve(&routes[0]) {
-                    Ok(resolved) => resolved.kind(),
-                    Err(code) => {
-                        let _ = discovery.shutdown(Duration::from_secs(2)).await;
-                        return Err(code);
-                    }
-                }
-            } else {
-                crate::discovery::DiscoveryKind::Native
-            };
-            if let Err(code) = crate::discovery::exact_native(routes.len(), kind) {
-                let _ = discovery.shutdown(Duration::from_secs(2)).await;
-                return Err(code);
-            }
-            match routes.into_iter().next() {
-                Some(route) => route,
-                None => {
-                    let _ = discovery.shutdown(Duration::from_secs(2)).await;
-                    return Err(ErrorCode::DeviceDisconnected);
-                }
-            }
-        }
+        Ok(routes) => routes,
         Err(code) => {
             let _ = discovery.shutdown(Duration::from_secs(2)).await;
             return Err(code);
         }
     };
-    Ok(ObservedPhone {
+    phones.retain_mut(|phone| match phone {
+        Ok(observed) => match stable
+            .iter()
+            .find(|route| route.device_id == observed.route.device_id)
+        {
+            // Swap in the fresh reference only when it is the same attachment:
+            // refresh() advances the attachment generation, so first-snapshot
+            // references no longer resolve, but a replugged phone's build and
+            // viewport evidence was measured on the old route. A moved device
+            // is recorded as ambiguous rather than installed on stale evidence.
+            Some(fresh)
+                if discovery
+                    .identities()
+                    .lock()
+                    .unwrap()
+                    .resolve(fresh)
+                    .map(|resolved| same_route(&observed.resolved, &resolved))
+                    .unwrap_or(false) =>
+            {
+                observed.route = fresh.clone();
+                true
+            }
+            Some(_) => {
+                *phone = Err(ErrorCode::DeviceIdentityAmbiguous);
+                true
+            }
+            None => false,
+        },
+        Err(_) => true,
+    });
+    if phones.iter().all(Result::is_err) {
+        let _ = discovery.shutdown(Duration::from_secs(2)).await;
+        return Err(phones
+            .iter()
+            .find_map(|phone| phone.as_ref().err().copied())
+            .unwrap_or(ErrorCode::DeviceDisconnected));
+    }
+    Ok(ObservedPhones {
         discovery,
-        route,
         capture,
-        build,
-        display: viewport.logical,
-        rotation: viewport.rotation,
+        phones,
     })
+}
+#[cfg(feature = "native-aoa")]
+fn same_route(a: &crate::identity::ResolvedRoute, b: &crate::identity::ResolvedRoute) -> bool {
+    a.usb().topology().ok() == b.usb().topology().ok()
+        && a.adb_attachment().transport_id == b.adb_attachment().transport_id
+        && a.adb_attachment().serial == b.adb_attachment().serial
+        && a.kind() == b.kind()
 }
 #[cfg(feature = "native-aoa")]
 async fn install_observed(
     parent: &Path,
     clock: Arc<dyn Clock + Send + Sync>,
-    observed: ObservedPhone,
+    observed: ObservedPhones,
 ) -> io::Result<(Arc<Service>, Hold)> {
-    let ObservedPhone {
-        mut discovery,
-        route,
+    let ObservedPhones {
+        discovery,
         capture,
-        build,
-        display,
-        rotation,
+        phones,
     } = observed;
-    let service = Service::new(
-        route.boot_id.clone(),
-        clock,
-        crate::frames::Limits::default(),
-    )
-    .map_err(service_error)?;
+    let boot = phones
+        .iter()
+        .find_map(|phone| {
+            phone
+                .as_ref()
+                .ok()
+                .map(|observed| observed.route.boot_id.clone())
+        })
+        .ok_or_else(|| service_error(ErrorCode::DeviceDisconnected))?;
+    let service =
+        Service::new(boot, clock, crate::frames::Limits::default()).map_err(service_error)?;
     service.set_media_root(parent.to_path_buf());
+    // Local OCR when the host ships tesseract; absent binary is not an error.
+    if let Ok(Some((engine, languages))) = tokio::task::spawn_blocking(crate::ocr::detect).await {
+        service.install_ocr(Box::new(engine), languages);
+    }
     let options = crate::native::touchscreen_options();
     let logical_max = u16::try_from(options.x.logical_maximum)
         .map_err(|_| service_error(ErrorCode::InvalidRequest))?;
     let logical_max_y = u16::try_from(options.y.logical_maximum)
         .map_err(|_| service_error(ErrorCode::InvalidRequest))?;
-    let mut profile = crate::frames::Profile {
-        build,
-        descriptor: crate::native::descriptor_identity(logical_max, logical_max_y)
-            .map_err(service_error)?,
-        backend: "adb-observe".into(),
-        display,
-        rotation,
-        geometry: crate::api::GeometryVersion(1),
-        mapping: crate::api::MappingVersion(1),
-        transform: crate::geometry::Transform {
-            rotation,
-            max_x: logical_max,
-            max_y: logical_max_y,
-            verified: false,
-            generic_screen: Some(display),
-        },
-    };
+    let descriptor =
+        crate::native::descriptor_identity(logical_max, logical_max_y).map_err(service_error)?;
     let store = crate::pairing_store::PairingStore::open(&parent.join("pairings"))
         .map_err(|_| service_error(ErrorCode::MappingUnverified))?;
-    if let Ok(Some(saved)) = store.load_calibration(&route.device_id, &profile) {
-        profile = saved;
-    }
-    let mapping = profile.transform.clone();
-    let verified = mapping.usable();
     let identities = discovery.identities();
-    let route_for_guard = route.clone();
-    let guard = move |reference: &crate::identity::RouteRef| {
-        if reference != &route_for_guard {
-            return Err(ErrorCode::LeaseInvalid);
-        }
-        let resolved = identities.lock().unwrap().resolve(reference)?;
-        Ok(crate::native::session::Binding {
-            route: resolved,
-            mapping: mapping.clone(),
-        })
-    };
-    let session = if verified {
-        crate::native::session::start(route.clone(), Duration::from_secs(2), guard)
-    } else {
-        crate::native::session::start_descriptor_probe(route.clone(), Duration::from_secs(2), guard)
-    }
-    .map_err(service_error)?;
-    let session = match session
-        .ready(Duration::from_secs(2), &crate::backend::Cancel::default())
-        .await
-    {
-        Ok(()) => session,
-        Err(code) => {
-            let _ = std::fs::write(parent.join("hid-ready.txt"), code.to_string());
-            let fallback = crate::session::Session::start_with_registration(
-                Duration::from_secs(2),
-                crate::session::Registration {
-                    settling: Duration::ZERO,
-                },
-                || Ok(crate::observation::ObserveSession),
-            )
-            .map_err(service_error)?;
-            if let Err(code) = fallback
-                .ready(Duration::from_secs(2), &crate::backend::Cancel::default())
-                .await
-            {
-                let _ = discovery.shutdown(Duration::from_secs(2)).await;
+    for phone in phones {
+        let PhoneObservation {
+            route,
+            resolved: _,
+            build,
+            display,
+            rotation,
+        } = match phone {
+            Ok(phone) => phone,
+            Err(code) => {
                 service.record_discovery(Err(code));
-                return Ok((service, Hold::Empty));
+                continue;
             }
-            profile.transform.verified = false;
-            profile.transform.generic_screen = None;
-            fallback
-        }
-    };
-    let descriptor = profile.descriptor.clone();
-    if let Err(code) = service.install_observed(
-        discovery.identities(),
-        route.clone(),
-        session,
-        profile,
-        Arc::new(crate::service::AdbCapture {
-            adb: capture,
-            descriptor,
+        };
+        let mut profile = crate::frames::Profile {
+            build,
+            descriptor: descriptor.clone(),
             backend: "adb-observe".into(),
-        }),
-    ) {
-        let _ = discovery.shutdown(Duration::from_secs(2)).await;
-        service.record_discovery(Err(code));
-        return Ok((service, Hold::Empty));
+            display,
+            rotation,
+            geometry: crate::api::GeometryVersion(1),
+            mapping: crate::api::MappingVersion(1),
+            transform: crate::geometry::Transform {
+                rotation,
+                max_x: logical_max,
+                max_y: logical_max_y,
+                verified: false,
+                generic_screen: Some(display),
+            },
+        };
+        if let Ok(Some(saved)) = store.load_calibration(&route.device_id, &profile) {
+            profile = saved;
+        }
+        let mapping = profile.transform.clone();
+        let verified = mapping.usable();
+        let route_for_guard = route.clone();
+        let guard_identities = identities.clone();
+        let guard = move |reference: &crate::identity::RouteRef| {
+            if reference != &route_for_guard {
+                return Err(ErrorCode::LeaseInvalid);
+            }
+            let resolved = guard_identities.lock().unwrap().resolve(reference)?;
+            Ok(crate::native::session::Binding {
+                route: resolved,
+                mapping: mapping.clone(),
+            })
+        };
+        let session = if verified {
+            crate::native::session::start(route.clone(), Duration::from_secs(2), guard)
+        } else {
+            crate::native::session::start_descriptor_probe(
+                route.clone(),
+                Duration::from_secs(2),
+                guard,
+            )
+        }
+        .map_err(service_error)?;
+        let session = match session
+            .ready(Duration::from_secs(2), &crate::backend::Cancel::default())
+            .await
+        {
+            Ok(()) => session,
+            Err(code) => {
+                let _ = std::fs::write(parent.join("hid-ready.txt"), code.to_string());
+                let fallback = crate::session::Session::start_with_registration(
+                    Duration::from_secs(2),
+                    crate::session::Registration {
+                        settling: Duration::ZERO,
+                    },
+                    || Ok(crate::observation::ObserveSession),
+                )
+                .map_err(service_error)?;
+                if let Err(code) = fallback
+                    .ready(Duration::from_secs(2), &crate::backend::Cancel::default())
+                    .await
+                {
+                    service.record_discovery(Err(code));
+                    continue;
+                }
+                profile.transform.verified = false;
+                profile.transform.generic_screen = None;
+                fallback
+            }
+        };
+        if let Err(code) = service.install_observed(
+            identities.clone(),
+            route.clone(),
+            session,
+            profile,
+            Arc::new(crate::service::AdbCapture {
+                adb: capture.clone(),
+                descriptor: descriptor.clone(),
+                backend: "adb-observe".into(),
+            }),
+        ) {
+            service.record_discovery(Err(code));
+            continue;
+        }
+        service.record_discovery(Ok(route));
     }
-    service.record_discovery(Ok(route));
     service.attach_phone(discovery);
     Ok((service, Hold::Empty))
 }
+
 fn service_error(code: ErrorCode) -> io::Error {
     io::Error::other(code.to_string())
+}
+
+fn initialize<T>(parent: &Path, start: impl FnOnce() -> io::Result<T>) -> io::Result<(Server, T)> {
+    let owner = Server::bind(parent)?;
+    let state = start()?;
+    Ok((owner, state))
+}
+
+#[test]
+fn contending_daemon_never_starts_discovery() {
+    let parent = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _owner = Server::bind(parent.path()).unwrap();
+    let result = initialize::<()>(parent.path(), || {
+        panic!("started discovery without ownership")
+    });
+    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::AddrInUse);
 }

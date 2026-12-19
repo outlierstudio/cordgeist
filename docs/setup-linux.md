@@ -1,8 +1,5 @@
 # Linux setup and diagnostics
 
-The v1 release candidate targets Samsung Galaxy Note 9 SM-N960F, Android 10,
-build QP1A.190711.020.N960FXXU4DSLB, portrait primary display only.
-S24 Ultra validation is deferred to v2. Start with [installation instructions](../README.md).
 For source builds, install pinned Rust and build/check as in README. Native prerequisites and local prefix settings are in
 [dependencies.md](dependencies.md). Install Google platform-tools separately;
 Cordgeist never silently downloads/selects an ADB binary.
@@ -29,7 +26,7 @@ handoff; no command kills the global server or installs drivers/rules.
 
 Before live input, choose an owned unlocked phone and a harmless visible
 test area. Establish exact USB/ADB identity, layout and calibration first. Keep
-phone data/screenshots/serials out of Git. The broader G1–G4 acceptance remains separate from this narrow Note 9 beta.
+phone data/screenshots/serials out of Git.
 
 Native discovery and handles belong to the daemon owner-worker path.
 The native factory refuses externally forced `LIBUSB_DEBUG` values other than 0

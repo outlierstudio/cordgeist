@@ -40,7 +40,9 @@ fn fixtures() -> Vec<(&'static str, Option<Value>, Value)> {
         ),
         (
             "input.android",
-            Some(json!({"auth":auth(),"seq":1,"command":{"kind":"press-button","button":"HOME"}})),
+            Some(
+                json!({"auth":auth(),"seq":1,"command":{"kind":"launch-app","package":"com.android.settings"}}),
+            ),
             action.clone(),
         ),
         (
@@ -82,6 +84,24 @@ fn fixtures() -> Vec<(&'static str, Option<Value>, Value)> {
             json!({"frame":frame(),"image":{"mimeType":"image/png","base64":"SYNTHETIC_ENCODED_IMAGE"},"settled":null}),
         ),
         ("input.tap", Some(visual.clone()), action.clone()),
+        (
+            "input.drag",
+            Some(
+                json!({"auth":auth(),"seq":1,"frame_id":"synthetic-frame","from":{"x":0.0,"y":0.0},"to":{"x":1.0,"y":1.0},"dwell_ms":400,"duration_ms":400}),
+            ),
+            action.clone(),
+        ),
+        ("input.doubletap", Some(visual.clone()), action.clone()),
+        (
+            "observations.viewport",
+            Some(json!({"auth":auth()})),
+            json!({"display":{"width":4,"height":8},"rotation":"r0"}),
+        ),
+        (
+            "apps.foreground",
+            Some(json!({"auth":auth()})),
+            json!({"package":"com.synthetic.foreground"}),
+        ),
         (
             "input.swipe",
             Some(
@@ -348,4 +368,17 @@ fn active_action_status_is_distinct_from_a_final_receipt() {
     let version_schema = serde_json::to_value(schemars::schema_for!(ProtocolVersion)).unwrap();
     assert_eq!(version_schema["const"], 1);
     assert_eq!(version_schema["type"], "integer");
+}
+
+#[test]
+fn android_commands_cannot_inject_buttons() {
+    for button in ["BACK", "HOME", "ENTER"] {
+        assert!(
+            serde_json::from_value::<cordgeist::api::AndroidCommand>(
+                json!({"kind":"press-button","button":button})
+            )
+            .is_err(),
+            "Use tracked HID via input.key, never AndroidCommand"
+        );
+    }
 }

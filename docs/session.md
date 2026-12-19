@@ -19,7 +19,7 @@ Initialization opens Context, Device, touch/keyboard Specs, then touch/keyboard
 Nodes. Header initializers supply native options. Internal event mode is selected;
 logging is disabled and externally forced LIBUSB_DEBUG is refused before Context
 creation. Device selection uses the exact bus/address branch explained in
-the Session implementation; no interface claim, accessory
+[decision 0004](decisions/0004-session-lifecycle.md); no interface claim, accessory
 switch, USB configuration change or first-device fallback is requested.
 
 Lifecycle phases are Initializing, Ready, Closing, Quarantined and Closed. Ready

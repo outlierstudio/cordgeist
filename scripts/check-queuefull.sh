@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/build/target-fake"
 export CORDGEIST_ADB="$CARGO_TARGET_DIR/no-host-adb"
 [[ ! -e "$CORDGEIST_ADB" ]] || { echo 'Expected absent software-test ADB path.' >&2; exit 2; }
-cargo test --locked --features fake --lib pairing_store::fork_regression -- --nocapture
-cargo test --locked --features fake --test adb capacity_rejection -- --nocapture
-cargo test --locked --features fake --test discovery outstanding_scan -- --nocapture
-cargo test --locked --features fake --test discovery_service -- --nocapture
+cargo test --offline --locked --features fake --lib pairing_store::fork_regression -- --nocapture
+cargo test --offline --locked --features fake --test adb capacity_rejection -- --nocapture
+cargo test --offline --locked --features fake --test discovery outstanding_scan -- --nocapture
+cargo test --offline --locked --features fake --test discovery_service -- --nocapture

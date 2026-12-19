@@ -1,11 +1,8 @@
 //! Bounded ADB adapter. Observation, one media push, and one scan-file shell
 //! command. No arbitrary shell or input API is exposed.
 use crate::api::{ErrorCode, Size};
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
@@ -18,15 +15,7 @@ pub struct Adb {
 pub struct Target {
     pub transport_id: u64,
 }
-pub struct Output {
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub stderr_truncated: bool,
-}
-pub struct Finished {
-    pub output: Output,
-    pub success: bool,
-}
+pub use crate::subprocess::{Finished, Output};
 pub struct Observed {
     pub png: Vec<u8>,
     pub image: Size,
@@ -48,7 +37,32 @@ pub fn configured_path() -> Option<PathBuf> {
         .map(|p| p.join("adb"))
         .find(|p| p.is_file())
 }
+pub(crate) fn configured_port() -> Result<u16, ErrorCode> {
+    match std::env::var("CORDGEIST_ADB_PORT") {
+        Err(std::env::VarError::NotPresent) => Ok(5037),
+        Ok(value) if value.bytes().all(|b| b.is_ascii_digit()) => value
+            .parse()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or(ErrorCode::InvalidRequest),
+        _ => Err(ErrorCode::InvalidRequest),
+    }
+}
+
 impl Adb {
+    pub(crate) fn configured() -> Result<Self, ErrorCode> {
+        static INSTANCE: std::sync::OnceLock<Result<Adb, ErrorCode>> = std::sync::OnceLock::new();
+        INSTANCE
+            .get_or_init(|| {
+                let port = configured_port()?;
+                Self::new(
+                    configured_path().ok_or(ErrorCode::BackendUnavailable)?,
+                    port,
+                )
+            })
+            .clone()
+    }
+
     pub fn new(executable: PathBuf, port: u16) -> Result<Self, ErrorCode> {
         if !executable.is_absolute() || port == 0 || !executable.is_file() {
             return Err(ErrorCode::BackendUnavailable);
@@ -452,70 +466,8 @@ impl Adb {
         if let Some(t) = target {
             cmd.args(["-t", &t.transport_id.to_string()]);
         }
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        // Kill/reap the entire subprocess group, including children holding pipes.
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let mut child = cmd.spawn().map_err(|error| {
-            // Stable host error details only: never executable paths, argv,
-            // environment or subprocess output. No retry or deadline extension.
-            eprintln!(
-                "adb-supervisor stage=spawn kind={:?} os-code={:?}",
-                error.kind(),
-                error.raw_os_error()
-            );
-            ErrorCode::BackendUnavailable
-        })?;
-        // A fast child can exit before Tokio records its pid. pid 0 must never
-        // be used as a process-group signal.
-        let pid = child.id().unwrap_or(0);
-        let mut group = ProcessGroup {
-            pid,
-            armed: pid != 0,
-        };
-        let stdout = child.stdout.take().ok_or(ErrorCode::ProcessFailed)?;
-        let stderr = child.stderr.take().ok_or(ErrorCode::ProcessFailed)?;
-        let work = async {
-            tokio::try_join!(
-                read_stdout(stdout, cap),
-                read_stderr(stderr, 256 * 1024),
-                async { child.wait().await.map_err(|_| ErrorCode::ProcessFailed) }
-            )
-        };
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(ErrorCode::ProcessCancelled),
-            r = tokio::time::timeout(deadline, work) => r.unwrap_or(Err(ErrorCode::ProcessTimeout)),
-        };
-        match result {
-            Ok((stdout, (stderr, stderr_truncated), status)) => {
-                group.armed = false;
-                Ok(Finished {
-                    success: status.success(),
-                    output: Output {
-                        stdout,
-                        stderr,
-                        stderr_truncated,
-                    },
-                })
-            }
-            Err(e) => {
-                #[cfg(unix)]
-                if pid != 0 {
-                    unsafe {
-                        kill(-(pid as i32), 9);
-                    }
-                }
-                let _ = child.start_kill();
-                child.wait().await.map_err(|_| ErrorCode::ProcessFailed)?;
-                group.armed = false;
-                Err(e)
-            }
-        }
+        cmd.args(args);
+        crate::subprocess::run(cmd, None, cap, deadline, cancel.cancelled()).await
     }
 }
 struct CancelSupervisor(CancellationToken);
@@ -523,26 +475,6 @@ impl Drop for CancelSupervisor {
     fn drop(&mut self) {
         self.0.cancel();
     }
-}
-// Last-resort safety if the supervisor task itself is terminated with its runtime.
-// Normal caller cancellation leaves it alive to kill AND explicitly reap.
-struct ProcessGroup {
-    pid: u32,
-    armed: bool,
-}
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {
-        if self.armed && self.pid != 0 {
-            #[cfg(unix)]
-            unsafe {
-                kill(-(self.pid as i32), 9);
-            }
-        }
-    }
-}
-#[cfg(unix)]
-unsafe extern "C" {
-    fn kill(pid: i32, signal: i32) -> i32;
 }
 fn shell_allowed(command: &str) -> bool {
     if matches!(
@@ -613,46 +545,6 @@ fn opaque_name(name: &str) -> bool {
         }))
         && matches!(ext, "png" | "jpg" | "mp4" | "partial")
 }
-async fn read_stdout(mut r: impl AsyncRead + Unpin, cap: usize) -> Result<Vec<u8>, ErrorCode> {
-    let mut bytes = Vec::new();
-    let mut buf = [0; 8192];
-    loop {
-        let n = r
-            .read(&mut buf)
-            .await
-            .map_err(|_| ErrorCode::ProcessFailed)?;
-        if n == 0 {
-            break;
-        }
-        if n > cap.saturating_sub(bytes.len()) {
-            return Err(ErrorCode::OutputLimit);
-        }
-        bytes.extend_from_slice(&buf[..n]);
-    }
-    Ok(bytes)
-}
-async fn read_stderr(
-    mut r: impl AsyncRead + Unpin,
-    cap: usize,
-) -> Result<(Vec<u8>, bool), ErrorCode> {
-    let mut bytes = Vec::new();
-    let mut truncated = false;
-    let mut buf = [0; 8192];
-    loop {
-        let n = r
-            .read(&mut buf)
-            .await
-            .map_err(|_| ErrorCode::ProcessFailed)?;
-        if n == 0 {
-            break;
-        }
-        let keep = n.min(cap.saturating_sub(bytes.len()));
-        truncated |= keep != n;
-        bytes.extend_from_slice(&buf[..keep]);
-    }
-    Ok((bytes, truncated))
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Authorization {
     Authorized,
@@ -829,8 +721,8 @@ impl Adb {
         target: &Target,
         cancel: CancellationToken,
     ) -> Result<Vec<u8>, ErrorCode> {
-        let first = self
-            .finish(
+        let stream = || {
+            self.finish(
                 Some(target),
                 &[
                     "exec-out",
@@ -844,10 +736,18 @@ impl Adb {
                 Duration::from_secs(3),
                 cancel.clone(),
             )
-            .await;
+        };
+        let first = stream().await;
         if let Ok(finished) = first {
             if let Some(body) = crate::android_ui::xml_body(&finished.output.stdout) {
-                return Ok(body.to_vec());
+                if !crate::android_ui::empty_webview(body) {
+                    return Ok(body.to_vec());
+                }
+                // Use only the latest hierarchy. Never merge references across observations.
+                let retry = stream().await?;
+                return crate::android_ui::xml_body(&retry.output.stdout)
+                    .map(<[u8]>::to_vec)
+                    .ok_or(ErrorCode::CaptureUnavailable);
             }
             let idle = finished
                 .output
@@ -984,6 +884,25 @@ impl Adb {
         }
         Ok(packages.remove(0))
     }
+    /// Package of the currently resumed activity, read-only dumpsys.
+    pub async fn foreground_app(
+        &self,
+        target: &Target,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>, ErrorCode> {
+        let output = self
+            .run(
+                Some(target),
+                &["shell", "dumpsys activity activities"],
+                256 * 1024,
+                Duration::from_secs(2),
+                cancel,
+            )
+            .await?;
+        let text =
+            std::str::from_utf8(&output.stdout).map_err(|_| ErrorCode::MetadataUnsupported)?;
+        Ok(foreground_package(text))
+    }
     pub async fn list_apps(
         &self,
         target: &Target,
@@ -1018,6 +937,29 @@ impl Adb {
     }
 }
 pub use crate::api::valid_package;
+
+/// `ResumedActivity`/`topResumedActivity` lines carry `package/activity` tokens
+/// embedded in ActivityRecord dumps. Extract and validate the package half.
+fn foreground_package(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if !line.contains("ResumedActivity") {
+            continue;
+        }
+        for token in line.split_whitespace().rev() {
+            let Some((package, _)) = token.split_once('/') else {
+                continue;
+            };
+            let package: String = package
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'))
+                .collect();
+            if valid_package(&package) && package.contains('.') {
+                return Some(package);
+            }
+        }
+    }
+    None
+}
 
 struct UiTemporary {
     adb: Adb,

@@ -1,6 +1,9 @@
 //! Owner-local tracked report transitions. No gestures or automatic retries.
 use crate::{api::ErrorCode, backend::Cancel, session::Failure};
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 /// Exact ranges in the pinned default keyboard descriptor: ordinary usages and modifiers.
 pub fn supported_key(usage: u16) -> bool {
@@ -17,6 +20,32 @@ pub enum Transition {
     Batch(Vec<Transition>),
     Key { usage: u16, down: bool },
     Contact { down: bool, x: u16, y: u16 },
+}
+const REPORT_GAP: Duration = Duration::from_millis(5);
+const CHORD_GAP: Duration = Duration::from_millis(25);
+const GROUP_SIZE: usize = 64;
+const GROUP_PAUSE: Duration = Duration::from_millis(125);
+
+pub(crate) fn typing_span(plan: &[Vec<Transition>], submit: bool) -> Duration {
+    let gaps = plan.len() + usize::from(submit) - 1;
+    let final_gaps = if submit {
+        1
+    } else {
+        plan.last().unwrap().len() - 1
+    };
+    CHORD_GAP * gaps as u32
+        + GROUP_PAUSE * (gaps / GROUP_SIZE) as u32
+        + REPORT_GAP * final_gaps as u32
+}
+
+impl Transition {
+    pub(crate) fn max_budget(&self) -> Duration {
+        match self {
+            Self::Text(_) | Self::TextSubmit(_) => Duration::from_millis(crate::api::MAX_TEXT_MS),
+            Self::Gesture(_) => Duration::from_millis(crate::api::MAX_GESTURE_BUDGET_MS),
+            _ => Duration::from_secs(10),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delivery {
@@ -60,51 +89,78 @@ impl TrackedInput {
             delivery: Delivery::NotSent,
             error: Some(Failure::code(code)),
         };
-        if let Transition::TextSubmit(text) = transition {
-            let had_text = match text.plan() {
-                Ok(plan) => !plan.is_empty(),
-                Err(code) => return rejected(code),
-            };
-            let first = self.execute(driver, Transition::Text(text), deadline, cancel);
-            if first.delivery != Delivery::Sent || first.error.is_some() {
-                return first;
-            }
-            let mut submit = self.execute(
-                driver,
-                Transition::Android(crate::api::AndroidCommand::PressButton {
-                    button: crate::api::AndroidButton::Enter,
-                }),
-                deadline,
-                cancel,
-            );
-            if had_text && (submit.delivery != Delivery::Sent || submit.error.is_some()) {
-                submit.delivery = Delivery::Partial;
-                self.quarantined = true;
-            }
-            return submit;
-        }
-        if let Transition::Text(text) = transition {
+        if let Transition::Text(text) | Transition::TextSubmit(text) = &transition {
             if self.quarantined {
                 return rejected(ErrorCode::BackendUnavailable);
             }
             if self.contact || !self.keys.is_empty() {
                 return rejected(ErrorCode::InvalidRequest);
             }
-            let plan = match text.plan() {
+            let mut plan = match text.plan() {
                 Ok(p) => p,
                 Err(e) => return rejected(e),
             };
+            if matches!(transition, Transition::TextSubmit(_)) {
+                plan.push(vec![
+                    Transition::Key {
+                        usage: 0x28,
+                        down: true,
+                    },
+                    Transition::Key {
+                        usage: 0x28,
+                        down: false,
+                    },
+                ]);
+            }
+            // Keep every chord on the owner. A slow submit must never cause a catch-up burst.
+            if Instant::now() + typing_span(&plan, false) >= deadline {
+                return rejected(ErrorCode::ProcessTimeout);
+            }
             let mut sent = false;
-            for chord in plan {
-                let mut result = self.execute(driver, Transition::Batch(chord), deadline, cancel);
-                if result.delivery != Delivery::Sent || result.error.is_some() {
-                    if sent {
-                        result.delivery = Delivery::Partial;
-                        self.quarantined = true;
+            let mut next = Instant::now();
+            for (index, chord) in plan.into_iter().enumerate() {
+                let mut start = None;
+                for key in chord {
+                    while Instant::now() < next {
+                        let reason = if cancel.cancelled() || driver.cancelled() {
+                            Some(ErrorCode::ProcessCancelled)
+                        } else if Instant::now() >= deadline {
+                            Some(ErrorCode::ProcessTimeout)
+                        } else {
+                            None
+                        };
+                        if let Some(code) = reason {
+                            self.quarantined = sent;
+                            return ReportResult {
+                                delivery: if sent {
+                                    Delivery::Partial
+                                } else {
+                                    Delivery::NotSent
+                                },
+                                error: Some(Failure::code(code)),
+                            };
+                        }
+                        std::thread::sleep(
+                            next.saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(2)),
+                        );
                     }
-                    return result;
+                    start.get_or_insert_with(Instant::now);
+                    let mut result = self.execute(driver, key, deadline, cancel);
+                    if result.delivery != Delivery::Sent || result.error.is_some() {
+                        if sent {
+                            result.delivery = Delivery::Partial;
+                            self.quarantined = true;
+                        }
+                        return result;
+                    }
+                    sent = true;
+                    next = Instant::now() + REPORT_GAP;
                 }
-                sent = true;
+                next = next.max(start.unwrap() + CHORD_GAP);
+                if (index + 1).is_multiple_of(GROUP_SIZE) {
+                    next += GROUP_PAUSE;
+                }
             }
             return ReportResult {
                 delivery: Delivery::Sent,

@@ -7,7 +7,7 @@ export CARGO_NET_OFFLINE=true
 failed=0
 for attempt in {1..20}; do
   echo "ADB software-fake investigation attempt $attempt/20"
-  if ! cargo test --locked --test adb -- --nocapture; then
+  if ! cargo test --offline --locked --test adb -- --nocapture; then
     failed=1
   fi
 done

@@ -8,8 +8,6 @@ use std::{
 
 pub const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 pub const MESSAGE_TIMEOUT: Duration = Duration::from_secs(2);
-pub const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(60);
-pub const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 fn remaining(deadline: Instant) -> io::Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())

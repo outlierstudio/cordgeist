@@ -1,0 +1,18 @@
+# syntax=docker/dockerfile:1
+# Explicitly acquired public inputs; see packaging/PORTABLE-BUILD.md.
+FROM ubuntu@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      autoconf automake ca-certificates gcc-10 g++-10 libtool make pkg-config python3 xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+COPY cmake-3.31.10-linux-x86_64.tar.gz /tmp/cmake-3.31.10-linux-x86_64.tar.gz
+RUN echo '3cb3dd247b6a1de2d0f4b20c6fd4326c9024e894cebc9dc8699758887e566ca7  /tmp/cmake-3.31.10-linux-x86_64.tar.gz' | sha256sum -c - \
+    && tar -xzf /tmp/cmake-3.31.10-linux-x86_64.tar.gz -C /opt \
+    && ln -s /opt/cmake-3.31.10-linux-x86_64/bin/cmake /usr/local/bin/cmake \
+    && rm /tmp/cmake-3.31.10-linux-x86_64.tar.gz
+COPY ninja-linux.zip /tmp/ninja-linux.zip
+RUN echo '0830252db77884957a1a4b87b05a1e2d9b5f658b8367f82999a941884cbe0238  /tmp/ninja-linux.zip' | sha256sum -c - \
+    && python3 -m zipfile -e /tmp/ninja-linux.zip /opt/ninja-bin \
+    && install -m 755 /opt/ninja-bin/ninja /usr/local/bin/ninja \
+    && rm -rf /tmp/ninja-linux.zip /opt/ninja-bin
+RUN gcc-10 --version | head -1 && cmake --version | head -1 && ninja --version

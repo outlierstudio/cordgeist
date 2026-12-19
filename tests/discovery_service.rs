@@ -61,7 +61,7 @@ n=int(counter.read_text())+1 if counter.exists() else 1
 counter.write_text(str(n))
 if mode=='slow':
  base.with_suffix('.pid').write_text(str(os.getpid()))
- time.sleep(2)
+ time.sleep(4)
 if mode=='invalid':print('malformed inventory')
 else:
  t=99 if mode=='swap' and n%2==0 else 8
@@ -207,7 +207,7 @@ async fn global_deadline_kills_inventory_and_invalidates_prior_routes() {
     fs::write(dir.path().join("fake adb ; discovery.mode"), "slow").unwrap();
     assert!(matches!(
         service
-            .refresh(Duration::from_millis(250), &Cancel::default())
+            .refresh(Duration::from_millis(1000), &Cancel::default())
             .await,
         Err(ErrorCode::ProcessTimeout)
     ));

@@ -193,6 +193,21 @@ pub struct ActionResult {
     pub receipt: Receipt,
     /// Present only for receipt.observationStatus=captured. No local-only path.
     pub observation: Option<ScreenshotResult>,
+    /// Best-effort post-action element dump captured alongside the observation.
+    /// Absent when unavailable; never silently substitutes for a screenshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elements: Option<ElementsResult>,
+}
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ViewportResult {
+    pub display: Size,
+    pub rotation: Rotation,
+}
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForegroundAppResult {
+    pub package: String,
 }
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -282,6 +297,10 @@ results! {
     Hold: ActionResult => "input.hold",
     Type: ActionResult => "input.type",
     Key: ActionResult => "input.key",
+    Drag: ActionResult => "input.drag",
+    DoubleTap: ActionResult => "input.doubletap",
+    Viewport: ViewportResult => "observations.viewport",
+    ForegroundApp: ForegroundAppResult => "apps.foreground",
     ActionStatus: ActionStatusResult => "actions.status",
     Cancel: CancelResult => "actions.cancel",
     Text: TextResult => "observations.text",
@@ -306,10 +325,65 @@ impl Call {
             Self::Hold { .. } => "input.hold",
             Self::Type { .. } => "input.type",
             Self::Key { .. } => "input.key",
+            Self::Drag { .. } => "input.drag",
+            Self::DoubleTap { .. } => "input.doubletap",
+            Self::Viewport { .. } => "observations.viewport",
+            Self::ForegroundApp { .. } => "apps.foreground",
             Self::ActionStatus { .. } => "actions.status",
             Self::Cancel { .. } => "actions.cancel",
             Self::Text { .. } => "observations.text",
             Self::MediaPush { .. } => "media.push",
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_action(input_status: InputStatus, cleanup: Cleanup) -> Response {
+    Response {
+        version: ProtocolVersion,
+        request_id: "test".into(),
+        boot_id: BootId("test".into()),
+        outcome: ResponseOutcome::Success {
+            result: Box::new(OperationResult::Drag(ActionResult {
+                warnings: vec![],
+                observation: None,
+                elements: None,
+                receipt: Receipt {
+                    action_id: ActionId("test".into()),
+                    seq: ActionSeq(1),
+                    transport: "FAKE".into(),
+                    started_ms: 0,
+                    finished_ms: 1,
+                    input_status,
+                    observation_status: ObservationStatus::NotRequested,
+                    cleanup,
+                    cancelled: false,
+                    retry_guidance: String::new(),
+                },
+            })),
+        },
+    }
+}
+
+impl OperationResult {
+    pub fn action(&self) -> Option<&ActionResult> {
+        match self {
+            Self::Tap(a)
+            | Self::Swipe(a)
+            | Self::Hold(a)
+            | Self::Drag(a)
+            | Self::DoubleTap(a)
+            | Self::Type(a)
+            | Self::Key(a)
+            | Self::Android(a) => Some(a),
+            _ => None,
+        }
+    }
+    pub fn incomplete_action(&self) -> bool {
+        self.action().is_some_and(|a| {
+            a.receipt.input_status != InputStatus::Sent
+                || a.receipt.cleanup != Cleanup::Neutral
+                || a.receipt.cancelled
+        })
     }
 }

@@ -4,6 +4,7 @@ use rmcp::ServiceExt;
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
+    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -11,6 +12,16 @@ fn dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     dir
+}
+struct Stop<'a>(&'a Path);
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        let _ = Command::new(env!("CARGO_BIN_EXE_cordgeist"))
+            .arg("--runtime")
+            .arg(self.0)
+            .args(["daemon", "stop", "--json"])
+            .output();
+    }
 }
 fn daemon(runtime: &std::path::Path, effect_log: Option<&std::path::Path>) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cordgeist"));
@@ -53,6 +64,7 @@ fn stdio_lists_catalogue_and_returns_a_png_block() {
     let runtime = dir.path();
     let effects = runtime.join("effects.log");
     daemon(runtime, Some(&effects));
+    let _stop = Stop(runtime);
     let mut child = Command::new(env!("CARGO_BIN_EXE_cordgeist"))
         .arg("--runtime")
         .arg(runtime)
@@ -190,6 +202,7 @@ async fn streamable_http_client_lists_tools_and_receives_png() {
     let runtime = dir.path();
     let effects = runtime.join("effects.log");
     daemon(runtime, Some(&effects));
+    let _stop = Stop(runtime);
     let token_path = runtime.join("token");
     std::fs::write(&token_path, b"test-token-value\n").unwrap();
     std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -286,9 +299,23 @@ async fn streamable_http_client_lists_tools_and_receives_png() {
         .output()
         .unwrap();
     assert_eq!(cli.status.code(), Some(2));
+    let path = runtime.join("remote-output.png");
+    let write = client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("mobile_save_screenshot").with_arguments(
+                serde_json::json!({"path":path})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await;
     drop(client);
     let _ = remote.kill();
     let _ = remote.wait();
+    assert!(!path.exists(), "Remote MCP must not create host files");
+    assert!(write.is_err() || write.unwrap().is_error == Some(true));
+    assert!(!tools.iter().any(|tool| tool == "mobile_save_screenshot"));
 }
 async fn connect(
     url: &str,

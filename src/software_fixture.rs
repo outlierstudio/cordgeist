@@ -100,21 +100,6 @@ impl SessionDriver for FakeSession {
             Transition::Android(AndroidCommand::LaunchApp { .. }) => {
                 self.stage.store(1, Ordering::SeqCst);
             }
-            Transition::Android(AndroidCommand::PressButton {
-                button: AndroidButton::Home,
-            }) => {
-                self.stage.store(0, Ordering::SeqCst);
-            }
-            Transition::Android(AndroidCommand::PressButton {
-                button: AndroidButton::Back,
-            }) => {
-                self.stage.store(1, Ordering::SeqCst);
-            }
-            Transition::Android(AndroidCommand::PressButton {
-                button: AndroidButton::Enter,
-            }) => {
-                self.stage.store(3, Ordering::SeqCst);
-            }
             Transition::Contact { down: true, .. } if self.stage.load(Ordering::SeqCst) == 1 => {
                 self.stage.store(2, Ordering::SeqCst);
             }
@@ -182,6 +167,7 @@ impl CaptureSource for FakeCapture {
             };
             let xml = format!("<hierarchy>{nodes}</hierarchy>");
             Ok(ElementCapture {
+                empty_webview: false,
                 elements: crate::android_ui::parse(
                     xml.as_bytes(),
                     Size {
@@ -209,6 +195,28 @@ impl CaptureSource for FakeCapture {
     > {
         Box::pin(async { Ok(vec!["com.android.settings".into()]) })
     }
+    fn viewport<'a>(
+        &'a self,
+        _: ResolvedRoute,
+        _: CancellationToken,
+    ) -> crate::service::ViewportFuture<'a> {
+        Box::pin(async {
+            Ok((
+                Size {
+                    width: 4,
+                    height: 8,
+                },
+                Rotation::R0,
+            ))
+        })
+    }
+    fn foreground_app<'a>(
+        &'a self,
+        _: ResolvedRoute,
+        _: CancellationToken,
+    ) -> crate::service::ForegroundFuture<'a> {
+        Box::pin(async { Ok(Some("com.synthetic.foreground".into())) })
+    }
 
     fn capture<'a>(&'a self, _: ResolvedRoute, _: CancellationToken) -> CaptureFuture<'a> {
         Box::pin(async move {
@@ -228,6 +236,28 @@ impl CaptureSource for FakeCapture {
                 backend: "software-fake".into(),
             })
         })
+    }
+}
+/// Deterministic SOFTWARE-ONLY OCR words matching the synthetic UI; never
+/// claims to be real device text.
+pub struct SoftwareOcr;
+impl crate::backend::Ocr for SoftwareOcr {
+    fn recognize(
+        &mut self,
+        _: Vec<u8>,
+        _: String,
+        _: u64,
+        _: &Cancel,
+    ) -> Result<Vec<crate::backend::Word>, ErrorCode> {
+        Ok(vec![crate::backend::Word {
+            text: "Bluetooth".into(),
+            confidence: 0.99,
+            origin: Point { x: 0., y: 3. },
+            size: Size {
+                width: 4,
+                height: 1,
+            },
+        }])
     }
 }
 pub struct Hold;
@@ -263,7 +293,11 @@ impl Rearm {
             .discovery
             .refresh(remaining()?, &Cancel::default())
             .await?;
-        if routes.len() != 1 || routes[0].device_id != *id {
+        let mut matches = routes.iter().filter(|route| route.device_id == *id);
+        let Some(route) = matches.next() else {
+            return Err(ErrorCode::DeviceDisconnected);
+        };
+        if matches.next().is_some() {
             return Err(ErrorCode::DeviceIdentityAmbiguous);
         }
         let session = Session::start_with_registration(
@@ -285,7 +319,7 @@ impl Rearm {
         session.ready(remaining()?, &Cancel::default()).await?;
         service.reconnect_software(
             self.discovery.identities(),
-            routes[0].clone(),
+            route.clone(),
             session,
             profile,
             capture,
@@ -367,6 +401,7 @@ pub async fn install(
             stage: stage.clone(),
         }),
     )?;
+    service.install_ocr(Box::new(SoftwareOcr), vec!["eng".into()]);
     service
         .set_software_rearm(Rearm {
             discovery,

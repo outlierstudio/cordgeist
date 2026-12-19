@@ -16,7 +16,15 @@ button { font:18px sans-serif; padding:12px; }
 <header>Cordgeist · synthetic test content<br><span id="instruction">Calibration target 1 of 3</span></header>
 <div id="arena"><button id="target" aria-label="Synthetic calibration target"></button></div>
 <div id="receipt" role="status">No touch observed</div>
-<section><h1>Swipe destination: panel TWO</h1><p>This panel contains no account or personal data.</p><label>ASCII test field <input id="ascii" autocomplete="off" spellcheck="false" placeholder="Synthetic ASCII only"></label><p id="typed">No text observed</p><button id="reset">Reset calibration</button></section>
+<section><h1>Swipe destination: panel TWO</h1><p>This panel contains no account or personal data.</p><label>Check order
+<select id="pattern">
+<option value="">Count only</option>
+<option value="lower">Lowercase</option>
+<option value="digits">Digits</option>
+<option value="shift">Shifted digits</option>
+<option value="printable">Printable ASCII</option>
+</select></label>
+<p><label>ASCII test field <input id="ascii" autocomplete="off" spellcheck="false" placeholder="Synthetic ASCII only"></label></p><p id="typed">No text observed</p><button id="clear">Clear field and counts</button> <button id="reset">Reset calibration</button></section>
 <section><h1>Swipe destination: panel THREE</h1><p>Visible scroll evidence.</p></section>
 <script>
 'use strict';
@@ -40,7 +48,29 @@ target.addEventListener('pointerup',event=>{
 });
 target.addEventListener('pointercancel',()=>{clearTimeout(timer);down=null;receipt.textContent='Pointer cancelled; reset before calibration';});
 arena.addEventListener('pointerdown',event=>{if(event.target!==target)receipt.textContent='MISS on synthetic background';});
-document.querySelector('#ascii').addEventListener('input',event=>{document.querySelector('#typed').textContent='ASCII field contains '+event.target.value.length+' characters';});
+const field=document.querySelector('#ascii'), mode=document.querySelector('#pattern');
+const shifted=[33,64,35,36,37,94,38,42,40,41];
+let enters=0;
+function showCounts(){
+ const value=field.value;
+ let errors=0;
+ for(let i=0;i<value.length;i++){
+  const expected=mode.value==='lower' ? 97+i%26 :
+   mode.value==='digits' ? 48+i%10 :
+   mode.value==='shift' ? shifted[i%10] :
+   mode.value==='printable' ? 32+i%95 : null;
+  if(expected!==null && value.charCodeAt(i)!==expected) errors++;
+ }
+ document.querySelector('#typed').textContent='ASCII field contains '+value.length+' characters · Enter '+enters+
+  (mode.value ? ' · Mismatches '+errors : '');
+}
+function clearField(){field.value='';enters=0;showCounts();}
+field.addEventListener('input',showCounts);
+field.addEventListener('keydown',event=>{
+ if(event.key==='Enter' && !event.repeat){enters++;showCounts();}
+});
+mode.addEventListener('change',clearField);
+document.querySelector('#clear').addEventListener('click',clearField);
 document.querySelector('#reset').addEventListener('click',()=>{reset();window.scrollTo(0,0);});
 reset();
 </script>

@@ -16,10 +16,17 @@ pub struct Transform {
 }
 impl Transform {
     pub fn usable(&self) -> bool {
-        self.verified || self.generic_screen.is_some()
+        self.verified
     }
 
     pub fn map(&self, size: Size, p: Point) -> Result<(u16, u16), ErrorCode> {
+        if !self.verified {
+            return Err(ErrorCode::MappingUnverified);
+        }
+        self.place(size, p)
+    }
+    /// Pixel-to-descriptor placement. This does not mark the mapping verified.
+    pub fn place(&self, size: Size, p: Point) -> Result<(u16, u16), ErrorCode> {
         if let Some(physical) = self.generic_screen {
             return ScreenGeometry {
                 physical,
@@ -28,13 +35,6 @@ impl Transform {
             }
             .map(p, self.max_x, self.max_y);
         }
-        if !self.verified {
-            return Err(ErrorCode::MappingUnverified);
-        }
-        self.place(size, p)
-    }
-    /// Pixel-to-descriptor placement. This does not mark the mapping verified.
-    pub fn place(&self, size: Size, p: Point) -> Result<(u16, u16), ErrorCode> {
         if size.width < 2
             || size.height < 2
             || self.max_x == 0

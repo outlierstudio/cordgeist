@@ -1,6 +1,6 @@
 //! Reusable local client. A mutation is never resent with a new identity.
 use super::{
-    framing::{self, MESSAGE_TIMEOUT, SCREENSHOT_TIMEOUT},
+    framing,
     server::{Hello, Welcome},
 };
 use crate::api::{BootId, Call, ErrorCode, ProtocolVersion, Request, Response};
@@ -90,16 +90,8 @@ fn once(
     coordinate_space: crate::api::CoordinateSpace,
 ) -> Result<Response, ClientError> {
     // Handshake and dispatch share the daemon's existing exchange budget.
-    let exchange_deadline = Instant::now()
-        + if call.is_app_launch() {
-            std::time::Duration::from_millis(crate::api::APP_LAUNCH_TIMEOUT_MS)
-        } else if matches!(call, Call::Calibrate { .. }) {
-            super::framing::CALIBRATION_TIMEOUT
-        } else if matches!(call, Call::Screenshot { .. } | Call::Elements { .. }) {
-            SCREENSHOT_TIMEOUT
-        } else {
-            MESSAGE_TIMEOUT
-        };
+    let exchange_deadline =
+        Instant::now() + Duration::from_millis(call.budget_ms(crate::api::DEFAULT_OPERATION_MS));
     let deadline = deadline.min(exchange_deadline);
     if Instant::now() >= deadline {
         return Err(ClientError::Expired);

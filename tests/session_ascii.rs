@@ -274,3 +274,68 @@ async fn maximum_ascii_payload_uses_existing_text_limit_and_neutral_chords() {
     }
     s.shutdown(Duration::from_secs(1)).await.unwrap();
 }
+
+#[tokio::test]
+async fn submit_uses_tracked_hid_enter_after_text() {
+    let (s, events) = owner(None, None).await;
+    let result = s
+        .submit(
+            Transition::TextSubmit(Text::new("us-ansi", "a")),
+            Duration::from_secs(1),
+            &Cancel::default(),
+        )
+        .await;
+    assert_eq!(result.delivery, Delivery::Sent);
+    assert_eq!(
+        *events.lock().unwrap(),
+        [(4, true), (4, false), (0x28, true), (0x28, false)]
+    );
+    s.shutdown(Duration::from_secs(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn paced_text_rejects_impossible_deadline_before_any_report() {
+    let (s, events) = owner(None, None).await;
+    let result = s
+        .submit(
+            text(&"A".repeat(8)),
+            Duration::from_millis(100),
+            &Cancel::default(),
+        )
+        .await;
+    assert_eq!(result.delivery, Delivery::NotSent);
+    assert!(events.lock().unwrap().is_empty());
+    s.shutdown(Duration::from_secs(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn paced_text_spaces_shifted_and_repeated_keys_including_submit() {
+    let (s, events) = owner(None, None).await;
+    let start = std::time::Instant::now();
+    let result = s
+        .submit(
+            Transition::TextSubmit(Text::new("us-ansi", "AAaa")),
+            Duration::from_secs(1),
+            &Cancel::default(),
+        )
+        .await;
+    assert_eq!(result.delivery, Delivery::Sent);
+    assert_eq!(events.lock().unwrap().len(), 14);
+    assert!(start.elapsed() >= Duration::from_millis(100));
+    s.shutdown(Duration::from_secs(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn long_text_reserves_a_neutral_pause_before_the_next_group() {
+    let (s, events) = owner(None, None).await;
+    let result = s
+        .submit(
+            text(&"a".repeat(65)),
+            Duration::from_millis(1700),
+            &Cancel::default(),
+        )
+        .await;
+    assert_eq!(result.delivery, Delivery::NotSent);
+    assert!(events.lock().unwrap().is_empty());
+    s.shutdown(Duration::from_secs(1)).await.unwrap();
+}

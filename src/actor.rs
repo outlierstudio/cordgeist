@@ -17,6 +17,7 @@ use std::{
 use tokio::sync::{Notify, oneshot};
 pub const QUEUE_CAPACITY: usize = 16;
 struct Work {
+    minimum_span_ms: u64,
     observation_revision: Option<u64>,
     frame_id: Option<crate::api::FrameId>,
     auth: Option<LeaseAuth>,
@@ -69,6 +70,7 @@ impl Drop for Client {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct ActorStatus {
+    pub leased: bool,
     pub observation_ready: bool,
     pub termination: Option<TerminationReason>,
     pub fenced: bool,
@@ -193,6 +195,10 @@ impl DeviceActor {
     pub fn status(&self) -> ActorStatus {
         let state = self.0.state.lock().unwrap();
         ActorStatus {
+            leased: state
+                .authority
+                .as_ref()
+                .is_some_and(|a| a.current_lease().is_some()),
             observation_ready: !state.fenced
                 && state
                     .reconnect
@@ -226,7 +232,7 @@ impl DeviceActor {
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or(ErrorCode::ProcessTimeout)?;
-        if remaining > Duration::from_secs(10) {
+        if remaining > transition.max_budget() {
             return Err(ErrorCode::InvalidRequest);
         }
         self.enqueue_with_deadline(Some(auth), None, transition, remaining, Some(deadline))
@@ -238,7 +244,7 @@ impl DeviceActor {
         transition: Transition,
         budget: Duration,
     ) -> Result<Ticket, ErrorCode> {
-        if budget.is_zero() || budget > Duration::from_secs(10) {
+        if budget.is_zero() || budget > transition.max_budget() {
             return Err(ErrorCode::InvalidRequest);
         }
         self.enqueue_with_deadline(auth, frame_id, transition, budget, None)
@@ -254,7 +260,7 @@ impl DeviceActor {
         deadline: Option<Instant>,
     ) -> Result<Ticket, ErrorCode> {
         self.expire_idle();
-        validate_payload(&transition)?;
+        let minimum_span_ms = validate_payload(&transition)?.as_millis() as u64;
         let mut state = self.0.state.lock().unwrap();
         if state.fenced || self.0.session.status().phase != crate::session::Phase::Ready {
             return Err(ErrorCode::LeaseInvalid);
@@ -272,11 +278,14 @@ impl DeviceActor {
                 reconnect.check_identity(auth.as_ref().ok_or(ErrorCode::LeaseInvalid)?)?;
                 None
             } else {
-                Some(reconnect.bind(
+                let now = self.0.clock.now_ms();
+                let revision = reconnect.bind(
                     auth.as_ref().ok_or(ErrorCode::LeaseInvalid)?,
                     frame_id.as_ref(),
-                    self.0.clock.now_ms(),
-                )?)
+                    now,
+                )?;
+                reconnect.require_remaining(now, minimum_span_ms)?;
+                Some(revision)
             }
         } else {
             None
@@ -300,6 +309,7 @@ impl DeviceActor {
         let (tx, rx) = oneshot::channel();
         let execution = Arc::new(AtomicU8::new(0));
         state.queue.push_back(Work {
+            minimum_span_ms,
             observation_revision,
             frame_id,
             auth,
@@ -409,7 +419,19 @@ async fn run(shared: Arc<Shared>) {
             } else if Instant::now() >= work.deadline {
                 reject(ErrorCode::ProcessTimeout)
             } else {
-                match authorization.as_ref().map_or(Ok(()), |check| check()) {
+                let admission = authorization
+                    .as_ref()
+                    .map_or(Ok(()), |check| check())
+                    .and_then(|()| {
+                        if work.minimum_span_ms > 0
+                            && let Some(reconnect) = &shared.state.lock().unwrap().reconnect
+                        {
+                            reconnect
+                                .require_remaining(shared.clock.now_ms(), work.minimum_span_ms)?;
+                        }
+                        Ok(())
+                    });
+                match admission {
                     Err(code) => {
                         dispatch_rejected = true;
                         reject(code)
@@ -469,14 +491,17 @@ async fn run(shared: Arc<Shared>) {
 }
 
 /// Admission limits only; Session remains authoritative for state/descriptor checks.
-fn validate_payload(t: &Transition) -> Result<(), ErrorCode> {
+fn validate_payload(t: &Transition) -> Result<Duration, ErrorCode> {
     match t {
         Transition::Android(command) => command.validate()?,
         Transition::Text(text) | Transition::TextSubmit(text) => {
-            text.plan()?;
+            return Ok(crate::session_input::typing_span(
+                &text.plan()?,
+                matches!(t, Transition::TextSubmit(_)),
+            ));
         }
         Transition::Gesture(gesture) => {
-            gesture.plan()?;
+            return Ok(gesture.plan()?.last().unwrap().0);
         }
         Transition::Batch(items)
             if items.is_empty()
@@ -489,7 +514,7 @@ fn validate_payload(t: &Transition) -> Result<(), ErrorCode> {
         }
         _ => {}
     }
-    Ok(())
+    Ok(Duration::ZERO)
 }
 #[derive(Clone, Copy)]
 pub enum Control {
@@ -698,7 +723,7 @@ impl DeviceActor {
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or(ErrorCode::ProcessTimeout)?;
-        if remaining > Duration::from_secs(10) {
+        if remaining > transition.max_budget() {
             return Err(ErrorCode::InvalidRequest);
         }
         self.enqueue_with_deadline(
@@ -793,14 +818,17 @@ impl DeviceActor {
 }
 
 impl DeviceActor {
-    pub(crate) fn authority_fence(&self) -> Result<crate::api::Fence, ErrorCode> {
-        self.0
-            .state
-            .lock()
-            .unwrap()
+    pub(crate) fn revoke_current(
+        &self,
+    ) -> Result<(crate::api::Fence, Option<crate::api::LeaseId>), ErrorCode> {
+        let mut state = self.0.state.lock().unwrap();
+        let authority = state
             .authority
             .as_ref()
-            .map(|a| a.fence())
-            .ok_or(ErrorCode::BackendUnavailable)
+            .ok_or(ErrorCode::BackendUnavailable)?;
+        let ended = (authority.fence(), authority.current_lease().cloned());
+        fence(&mut state, TerminationReason::Revoked);
+        self.0.wake.notify_one();
+        Ok(ended)
     }
 }

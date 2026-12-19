@@ -31,7 +31,8 @@ Apache-2.0 manifest (supplied LICENSE retains some original MIT contributions), 
 Release checksum recorded in Cargo.lock. Its official stdio adapter is implemented with per-session private authority. SDK notices are retained under vendor/notices.
 No proxy, scrcpy, OCR model, APK/DEX helper or Google platform-tools is bundled.
 
-Production native artifacts and deterministic fake-libusb artifacts use separate build directories.
+Production native
+artifacts and deterministic fake-libusb artifacts use separate build directories.
 
 Metadata format source inspected on 2026-11-05:
 https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/include/input/DisplayViewport.h

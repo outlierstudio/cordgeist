@@ -5,7 +5,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,8 +39,8 @@ fn check_path(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-fn owned_mode(path: &Path, mode: u32) -> io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
+fn owned_mode(file: &File, mode: u32) -> io::Result<()> {
+    let meta = file.metadata()?;
     if !meta.is_file()
         || meta.nlink() != 1
         || meta.uid() != unsafe { libc::geteuid() }
@@ -50,27 +50,44 @@ fn owned_mode(path: &Path, mode: u32) -> io::Result<()> {
     }
     Ok(())
 }
-impl LeaseFile {
-    pub fn create(path: &Path, grant: &LeaseGrant) -> io::Result<Self> {
-        check_path(path)?;
-        if let Some(parent) = path.parent() {
-            owned_mode_dir(parent)?;
-        }
+pub(crate) struct PendingLease {
+    file: tempfile::NamedTempFile,
+    path: PathBuf,
+}
+impl PendingLease {
+    pub(crate) fn publish(mut self, grant: &LeaseGrant) -> io::Result<LeaseFile> {
         let doc = Document {
             auth: grant.auth.clone(),
             next_seq: grant.next_seq.0,
             idle_deadline_ms: grant.idle_deadline_ms,
             uncertain: Vec::new(),
         };
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        owned_mode(path, 0o600)?;
-        write_doc(&mut file, &doc)?;
-        Ok(Self { path: path.into() })
+        write_doc(self.file.as_file_mut(), &doc)?;
+        self.file
+            .persist_noclobber(&self.path)
+            .map_err(|e| e.error)?;
+        Ok(LeaseFile { path: self.path })
+    }
+}
+impl LeaseFile {
+    pub(crate) fn prepare(path: &Path) -> io::Result<PendingLease> {
+        check_path(path)?;
+        let parent = path.parent().ok_or_else(denied)?;
+        owned_mode_dir(parent)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        let file = tempfile::NamedTempFile::new_in(parent)?;
+        owned_mode(file.as_file(), 0o600)?;
+        Ok(PendingLease {
+            file,
+            path: path.into(),
+        })
+    }
+    pub fn create(path: &Path, grant: &LeaseGrant) -> io::Result<Self> {
+        Self::prepare(path)?.publish(grant)
     }
     pub fn open(path: &Path) -> io::Result<Self> {
         check_path(path)?;
@@ -82,7 +99,7 @@ impl LeaseFile {
     }
     pub fn allocate(&self) -> io::Result<Allocation> {
         let (file, doc) = open_locked(&self.path)?;
-        if doc.next_seq == 0 {
+        if matches!(doc.next_seq, 0 | u64::MAX) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(Allocation {
@@ -102,9 +119,12 @@ impl Allocation {
     /// Call only after the IPC request was fully written.
     pub fn commit_sent(&mut self, uncertain: bool) -> io::Result<()> {
         if uncertain {
+            if self.doc.uncertain.len() >= 256 {
+                self.doc.uncertain.remove(0);
+            }
             self.doc.uncertain.push(self.seq);
         }
-        self.doc.next_seq = self.seq.saturating_add(1);
+        self.doc.next_seq = self.seq.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
         write_doc(&mut self.file, &self.doc)?;
         Ok(())
     }
@@ -118,14 +138,23 @@ fn owned_mode_dir(path: &Path) -> io::Result<()> {
 }
 fn open_locked(path: &Path) -> io::Result<(File, Document)> {
     check_path(path)?;
+    owned_mode_dir(path.parent().ok_or_else(denied)?)?;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
-    owned_mode(path, 0o600)?;
-    file.lock()
-        .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+    owned_mode(&file, 0o600)?;
+    let until = std::time::Instant::now() + crate::ipc::framing::MESSAGE_TIMEOUT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     let doc = read_doc(&mut file)?;
     Ok((file, doc))
 }
@@ -135,7 +164,7 @@ fn read_locked(path: &Path) -> io::Result<Document> {
 fn read_doc(file: &mut File) -> io::Result<Document> {
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > 64 * 1024 {
         return Err(io::ErrorKind::InvalidData.into());
     }

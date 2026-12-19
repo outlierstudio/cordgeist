@@ -4,8 +4,8 @@ cd "$(dirname "$0")/.."
 export AOAHID_LIB_DIR=${AOAHID_LIB_DIR:-"$PWD/build/native-prefix/lib"}
 [[ -f "$AOAHID_LIB_DIR/libaoahid.so" ]] || { echo 'Run scripts/build-native.sh first' >&2; exit 1; }
 # Real library and project ABI tests. No phone is opened.
-cargo test --workspace --locked --features native-aoa
-cargo build --locked --features native-aoa --bin native-check
+cargo test --offline --workspace --locked --features native-aoa
+cargo build --offline --locked --features native-aoa --bin native-check
 # Verify from an ordinary loader environment, outside cargo's LD_LIBRARY_PATH.
 env -u LD_LIBRARY_PATH ./target/debug/native-check
 # Completely separate deterministic SOFTWARE FAKE build; never installed.
@@ -25,7 +25,7 @@ case "$sanitize" in
 esac
 cmake -S native/discovery-test -B "$test_build" -G Ninja -DAOAHID_SANITIZE="$sanitize"
 cmake --build "$test_build" --parallel 2
-cargo test --locked --features native-aoa --lib --no-run --message-format=json > build/discovery-test-artifacts.json
+cargo test --offline --locked --features native-aoa --lib --no-run --message-format=json > build/discovery-test-artifacts.json
 test_binary=$(python3 - <<'PYCODE'
 import json
 from pathlib import Path

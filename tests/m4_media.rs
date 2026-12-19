@@ -5,6 +5,7 @@ mod fixtures;
 use std::{
     io::Write,
     os::unix::fs::PermissionsExt,
+    path::Path,
     process::{Command, Stdio},
 };
 fn dir() -> tempfile::TempDir {
@@ -14,6 +15,16 @@ fn dir() -> tempfile::TempDir {
 }
 fn png() -> Vec<u8> {
     b"\x89PNG\r\n\x1a\nrest".to_vec()
+}
+struct Stop<'a>(&'a Path);
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        let _ = Command::new(env!("CARGO_BIN_EXE_cordgeist"))
+            .arg("--runtime")
+            .arg(self.0)
+            .args(["daemon", "stop", "--json"])
+            .output();
+    }
 }
 fn daemon(runtime: &std::path::Path) {
     let out = Command::new(env!("CARGO_BIN_EXE_cordgeist"))
@@ -76,6 +87,7 @@ fn same_sequence_rejects_a_different_file_and_keeps_one_destination() {
     let dir = dir();
     let runtime = dir.path();
     daemon(runtime);
+    let _stop = Stop(runtime);
     let lease = lease(runtime);
     let first = runtime.join("one.png");
     let second = runtime.join("two.png");
@@ -139,6 +151,7 @@ fn import_reads_only_the_daemon_runtime() {
     let dir = dir();
     let runtime = dir.path();
     daemon(runtime);
+    let _stop = Stop(runtime);
     let lease = lease(runtime);
     let inside = runtime.join("inside.png");
     std::fs::write(&inside, png()).unwrap();
@@ -156,6 +169,7 @@ fn import_faults_keep_copy_and_index_distinct() {
     let dir = dir();
     let runtime = dir.path();
     daemon(runtime);
+    let _stop = Stop(runtime);
     let lease = lease(runtime);
     let good = runtime.join("shot.png");
     std::fs::write(&good, png()).unwrap();
@@ -211,7 +225,6 @@ fn import_faults_keep_copy_and_index_distinct() {
         "fault-interrupt.png",
         "fault-full.png",
         "fault-mismatch.png",
-        "hostile.png",
         "notes.txt",
     ] {
         let path = runtime.join(name);
@@ -310,4 +323,37 @@ fn stage_is_not_import_and_package_starts() {
         .arg(&pkg_runtime)
         .args(["daemon", "stop", "--json"])
         .output();
+}
+
+#[test]
+fn staging_rejects_empty_authority_and_oversize_without_partial_output() {
+    let dir = dir();
+    let token = dir.path().join("token");
+    for (line, size) in [
+        (b"".as_slice(), 20),
+        (b"fixture".as_slice(), 8 * 1024 * 1024 + 1),
+    ] {
+        std::fs::write(&token, line).unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cordgeist"))
+            .arg("--runtime")
+            .arg(dir.path())
+            .args(["stage", "--token-file"])
+            .arg(&token)
+            .args(["--kind", "image"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(line).unwrap();
+        input.write_all(b"\n").unwrap();
+        let mut payload = png();
+        payload.resize(size, 0);
+        let _ = input.write_all(&payload);
+        drop(input);
+        assert!(!child.wait().unwrap().success());
+        assert!(!dir.path().join("staging").exists());
+    }
 }

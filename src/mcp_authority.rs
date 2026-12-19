@@ -85,15 +85,27 @@ impl Authority {
         let OperationResult::List(list) = *result else {
             return Err("Invalid inventory".into());
         };
-        if list.devices.len() != 1
-            || selected.is_some_and(|id| list.devices.first().is_none_or(|d| d.device_id.0 != id))
-        {
-            return Err("Connect exactly one authorized USB phone".into());
+        if list.devices.is_empty() {
+            return Err("Connect an authorized USB phone".into());
         }
+        let device = match selected {
+            Some(id) => list
+                .devices
+                .iter()
+                .find(|d| d.device_id.0 == id)
+                .cloned()
+                .ok_or_else(|| "Requested device is not connected or authorized".to_string())?,
+            None => {
+                if list.devices.len() != 1 {
+                    return Err("Several phones connected; pass the exact device ID".into());
+                }
+                list.devices[0].clone()
+            }
+        };
         let response = self
             .exchange(
                 Call::Acquire {
-                    device: list.devices[0].device_id.clone(),
+                    device: device.device_id.clone(),
                     reason: "MCP session".into(),
                     label: None,
                     idle_ttl_s: 60,

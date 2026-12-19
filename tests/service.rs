@@ -1,6 +1,5 @@
 #![cfg(target_os = "linux")]
 //! Explicit SOFTWARE FAKE USB, ADB inventory, capture and Session. No phone proof.
-mod common;
 #[path = "support/fixtures.rs"]
 mod fixtures;
 use cordgeist::{
@@ -216,9 +215,9 @@ fn profile() -> Profile {
         },
     }
 }
-struct Fixture {
+struct Fixture<I = FakeInventory> {
     service: Arc<Service>,
-    discovery: DiscoveryService<FakeInventory>,
+    discovery: DiscoveryService<I>,
     _dir: tempfile::TempDir,
     clock: Arc<FakeClock>,
     effects: Arc<AtomicUsize>,
@@ -254,6 +253,26 @@ async fn setup_generic(
     verified: bool,
     generic: bool,
 ) -> Fixture {
+    setup_inventory(
+        receipts,
+        gate,
+        apply,
+        source,
+        verified,
+        generic,
+        FakeInventory,
+    )
+    .await
+}
+async fn setup_inventory<I: InventorySource>(
+    receipts: usize,
+    gate: Option<Gate>,
+    apply: bool,
+    source: Option<Arc<dyn CaptureSource>>,
+    verified: bool,
+    generic: bool,
+    inventory: I,
+) -> Fixture<I> {
     let dir = fixtures::private_tempdir();
     let store = PairingStore::open(dir.path()).unwrap();
     store
@@ -267,7 +286,7 @@ async fn setup_generic(
         )
         .unwrap();
     let worker = DiscoveryWorker::start(|| Ok(FakeUsb)).unwrap();
-    let mut discovery = DiscoveryService::new(worker, FakeInventory, store).unwrap();
+    let mut discovery = DiscoveryService::new(worker, inventory, store).unwrap();
     let routes = discovery
         .refresh(Duration::from_secs(1), &Cancel::default())
         .await
@@ -993,7 +1012,7 @@ async fn bounded_receipts_images_and_safe_events_do_not_export_payloads() {
     let f = setup(1, None, false).await;
     let a = acquire(&f.service).await;
     let frame = screenshot(&f.service, &a).await.frame;
-    result(
+    let typed = result(
         &f.service,
         Call::Type {
             submit: false,
@@ -1004,6 +1023,22 @@ async fn bounded_receipts_images_and_safe_events_do_not_export_payloads() {
         },
     )
     .await;
+    assert!(
+        typed
+            .action()
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("unverified"))
+    );
+    assert!(
+        typed
+            .action()
+            .unwrap()
+            .receipt
+            .retry_guidance
+            .contains("may still be arriving")
+    );
     for _ in 0..70 {
         result(&f.service, Call::Status).await;
     }
@@ -1022,24 +1057,11 @@ async fn bounded_receipts_images_and_safe_events_do_not_export_payloads() {
 async fn real_adb_observation_adapter_failure_after_input_retains_final_receipt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fake-adb");
-    common::python(
+    std::os::unix::fs::symlink(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/service-fake-adb.sh"),
         &path,
-        r#"#!/usr/bin/python3
-import sys,pathlib
-base=pathlib.Path(__file__)
-a=sys.argv[1:]
-assert a[:4]==['-H','127.0.0.1','-P','5039']
-if a[4:]==['devices','-l']:print('List of devices attached\nSYNTHETIC device usb:1-2 transport_id:8\n')
-elif a[4:]==['-t','8','shell','getprop','ro.build.fingerprint']:print('synthetic-build')
-elif a[4:]==['-t','8','shell','dumpsys','input']:print(base.with_suffix('.viewport').read_text())
-elif a[4:]==['-t','8','shell','am','get-current-user']:print(0)
-elif a[4:]==['-t','8','shell','wm','size']:print('Physical size: 4x8')
-elif a[4:]==['-t','8','exec-out','screencap','-p']:
- if base.with_suffix('.fail').exists():raise SystemExit(1)
- sys.stdout.buffer.write(base.with_suffix('.png').read_bytes())
-else:raise SystemExit(2)
-"#,
-    );
+    )
+    .unwrap();
     std::fs::write(
         path.with_extension("viewport"),
         include_bytes!("fixtures/aosp-viewport.txt"),
@@ -1792,30 +1814,32 @@ async fn expired_external_deadline_rejects_admission_and_budget_cap_stays_valida
 
 #[tokio::test]
 async fn unverified_mapping_fences_touch_and_keyboard_before_effects() {
-    let f = setup_mapping(4, None, false, None, false).await;
-    let auth = acquire(&f.service).await;
-    let frame = screenshot(&f.service, &auth).await.frame;
-    let calls = [
-        tap(&auth, &frame, 1),
-        Call::Type {
-            submit: false,
-            auth: auth.clone(),
-            seq: ActionSeq(1),
-            frame_id: frame.id.clone(),
-            text: "synthetic".into(),
-        },
-        Call::Key {
-            auth: auth.clone(),
-            seq: ActionSeq(1),
-            frame_id: frame.id.clone(),
-            key: "enter".into(),
-        },
-    ];
-    for call in calls {
-        assert_eq!(error(&f.service, call).await, ErrorCode::MappingUnverified);
+    for generic in [false, true] {
+        let f = setup_generic(4, None, false, None, false, generic).await;
+        let auth = acquire(&f.service).await;
+        let frame = screenshot(&f.service, &auth).await.frame;
+        let calls = [
+            tap(&auth, &frame, 1),
+            Call::Type {
+                submit: false,
+                auth: auth.clone(),
+                seq: ActionSeq(1),
+                frame_id: frame.id.clone(),
+                text: "synthetic".into(),
+            },
+            Call::Key {
+                auth: auth.clone(),
+                seq: ActionSeq(1),
+                frame_id: frame.id.clone(),
+                key: "enter".into(),
+            },
+        ];
+        for call in calls {
+            assert_eq!(error(&f.service, call).await, ErrorCode::MappingUnverified);
+        }
+        assert_eq!(f.effects.load(Ordering::SeqCst), 0);
+        f.service.shutdown().await;
     }
-    assert_eq!(f.effects.load(Ordering::SeqCst), 0);
-    f.service.shutdown().await;
 }
 
 #[tokio::test]
@@ -2052,9 +2076,12 @@ async fn default_action_has_no_capture_and_observation_policy_is_replay_identity
     assert!(
         matches!(f.service.handle(req).await.outcome,ResponseOutcome::Success{result} if matches!(result.as_ref(),OperationResult::Tap(a) if a.receipt.observation_status==ObservationStatus::Captured))
     );
-    assert_eq!(count.load(Ordering::SeqCst), 2);
+    // observe_after samples until the frame is stable for its settle budget;
+    // at least one extra capture, possibly several while waiting it out.
+    let after_action = count.load(Ordering::SeqCst);
+    assert!(after_action >= 2);
     screenshot(&f.service, &auth).await;
-    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert_eq!(count.load(Ordering::SeqCst), after_action + 1);
     f.service.shutdown().await;
 }
 
@@ -2119,7 +2146,7 @@ async fn screen_pixels_convert_in_dispatcher_and_legacy_pixels_do_not_mix() {
 #[tokio::test]
 async fn generic_rotation_refresh_warns_retires_frames_and_retains_receipts() {
     // Software evidence only: dispatcher/actor geometry and receipt invariants.
-    let f = setup_generic(4, None, true, None, false, true).await;
+    let f = setup_generic(4, None, true, None, true, true).await;
     let auth = acquire(&f.service).await;
     let first = screenshot(&f.service, &auth).await;
     let sent = action(result(&f.service, tap(&auth, &first.frame, 1)).await);
@@ -2133,11 +2160,171 @@ async fn generic_rotation_refresh_warns_retires_frames_and_retains_receipts() {
         error(&f.service, tap(&auth, &first.frame, 2)).await,
         ErrorCode::FrameExpired
     );
-    let sent = action(result(&f.service, tap(&auth, &rotated.frame, 3)).await);
-    assert!(!sent.warnings.is_empty());
-    assert_eq!(sent.receipt.input_status, InputStatus::Sent);
+    assert_eq!(
+        error(&f.service, tap(&auth, &rotated.frame, 3)).await,
+        ErrorCode::MappingUnverified
+    );
     let old = final_receipt(&f.service, &auth, 1).await;
     assert_eq!(old.receipt.seq, ActionSeq(1));
-    assert_eq!(f.effects.load(Ordering::SeqCst), 2);
+    assert_eq!(f.effects.load(Ordering::SeqCst), 1);
+    f.service.shutdown().await;
+}
+
+#[tokio::test]
+async fn long_hold_runs_with_the_advertised_mcp_budget() {
+    let f = setup(2, None, false).await;
+    let auth = acquire(&f.service).await;
+    let frame = screenshot(&f.service, &auth).await.frame;
+    let mut req = request(Call::Hold {
+        auth,
+        seq: ActionSeq(1),
+        frame_id: frame.id,
+        point: Point { x: 1., y: 1. },
+        duration_ms: 1500,
+    });
+    req.deadline_ms = req.call.budget_ms(DEFAULT_OPERATION_MS);
+    req.observe_after = false;
+    let start = Instant::now();
+    let ResponseOutcome::Success { result } = f.service.handle(req).await.outcome else {
+        panic!("hold refused")
+    };
+    let receipt = &result.action().unwrap().receipt;
+    assert_eq!(receipt.input_status, InputStatus::Sent);
+    assert_eq!(receipt.cleanup, Cleanup::Neutral);
+    assert!(start.elapsed() >= Duration::from_millis(1500));
+    f.service.shutdown().await;
+}
+
+#[tokio::test]
+async fn inventory_and_revoke_identify_actual_ownership() {
+    let f = setup(2, None, false).await;
+    let auth = acquire(&f.service).await;
+    let OperationResult::List(list) = result(&f.service, Call::List).await else {
+        panic!()
+    };
+    assert!(
+        list.devices
+            .iter()
+            .any(|d| d.device_id == auth.device_id && matches!(d.health, DeviceHealth::Leased))
+    );
+    let revoke = Call::Revoke {
+        device: auth.device_id.clone(),
+    };
+    let OperationResult::Revoke(ended) = result(&f.service, revoke.clone()).await else {
+        panic!()
+    };
+    assert!(ended.lease_id.as_ref() == Some(&auth.lease_id));
+    assert_eq!(ended.cleanup, Cleanup::Neutral);
+    let OperationResult::Revoke(again) = result(&f.service, revoke).await else {
+        panic!()
+    };
+    assert!(again.lease_id.is_none());
+    f.service.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_identity_does_not_misreport_an_unavailable_backend() {
+    let f = setup(2, None, false).await;
+    let code = error(
+        &f.service,
+        Call::Acquire {
+            device: DeviceId("missing".into()),
+            reason: "test".into(),
+            label: None,
+            idle_ttl_s: 30,
+        },
+    )
+    .await;
+    assert_eq!(code.to_string(), "device-unknown");
+    acquire(&f.service).await;
+    f.service.shutdown().await;
+}
+
+#[cfg(feature = "native-aoa")]
+mod common;
+
+#[cfg(feature = "native-aoa")]
+#[tokio::test]
+async fn paced_typing_survives_route_expiry_with_matching_fake_inventory() {
+    check_long_typing(false).await;
+}
+#[cfg(feature = "native-aoa")]
+#[tokio::test]
+async fn paced_typing_stops_when_fake_transport_changes() {
+    check_long_typing(true).await;
+}
+#[cfg(feature = "native-aoa")]
+async fn check_long_typing(change_transport: bool) {
+    let dir = fixtures::private_tempdir();
+    let path = dir.path().join("fake-adb");
+    common::python(
+        &path,
+        r#"
+print("List of devices attached")
+import pathlib
+transport = 10 if pathlib.Path(__file__).with_suffix(".changed").exists() else 8
+print(f"SYNTHETIC device usb:1-2 transport_id:{transport}")
+print("SYNTHETIC_B device usb:1-3 transport_id:9")
+"#,
+    );
+    let inventory = cordgeist::adb::Adb::new(path, 5039).unwrap();
+    let f = setup_inventory(2, None, false, None, true, false, inventory).await;
+    f.service.attach_phone(f.discovery);
+    let auth = acquire(&f.service).await;
+    let frame = screenshot(&f.service, &auth).await.frame;
+    let mut req = request(Call::Type {
+        auth,
+        seq: ActionSeq(1),
+        frame_id: frame.id,
+        text: String::from_utf8(vec![33; 256]).unwrap(),
+        submit: false,
+    });
+    req.deadline_ms = req.call.budget_ms(DEFAULT_OPERATION_MS);
+    req.observe_after = false;
+    let change = async {
+        if change_transport {
+            while f.effects.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            std::fs::write(dir.path().join("fake-adb.changed"), []).unwrap();
+        }
+    };
+    let (response, _) = tokio::join!(
+        f.service.handle(req),
+        tokio::time::timeout(Duration::from_secs(2), change)
+    );
+    let ResponseOutcome::Success { result } = response.outcome else {
+        panic!("typing refused")
+    };
+    let receipt = &result.action().unwrap().receipt;
+    let presses = f.effects.load(Ordering::SeqCst);
+    if change_transport {
+        assert_eq!(receipt.input_status, InputStatus::Partial);
+        assert!(
+            (1..350).contains(&presses),
+            "must stop before the original route expires"
+        );
+    } else {
+        assert_eq!(receipt.input_status, InputStatus::Sent);
+        assert_eq!(receipt.cleanup, Cleanup::Neutral);
+        assert_eq!(presses, 512);
+    }
+    f.service.shutdown().await;
+}
+#[tokio::test]
+async fn typing_that_cannot_fit_the_remaining_frame_age_sends_nothing() {
+    let f = setup(2, None, false).await;
+    let auth = acquire(&f.service).await;
+    let frame = screenshot(&f.service, &auth).await.frame;
+    f.clock.0.fetch_add(29_900, Ordering::SeqCst);
+    let call = Call::Type {
+        auth,
+        seq: ActionSeq(1),
+        frame_id: frame.id,
+        text: String::from_utf8(vec![33; 8]).unwrap(),
+        submit: false,
+    };
+    assert_eq!(error(&f.service, call).await, ErrorCode::FrameExpired);
+    assert_eq!(f.effects.load(Ordering::SeqCst), 0);
     f.service.shutdown().await;
 }

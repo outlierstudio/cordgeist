@@ -17,7 +17,7 @@ impl Default for Limits {
             frames: 4,
             frame_bytes: 8 * 1024 * 1024,
             receipts: 16,
-            operation_ms: 1500,
+            operation_ms: DEFAULT_OPERATION_MS,
         }
     }
 }
@@ -27,7 +27,7 @@ impl Limits {
             || !(1..=16).contains(&self.frames)
             || !(1024..=32 * 1024 * 1024).contains(&self.frame_bytes)
             || !(1..=256).contains(&self.receipts)
-            || !(100..=1500).contains(&self.operation_ms)
+            || !(100..=DEFAULT_OPERATION_MS).contains(&self.operation_ms)
         {
             return Err(ErrorCode::InvalidRequest);
         }

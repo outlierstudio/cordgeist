@@ -240,12 +240,20 @@ fn fake_daemon(runtime: &std::path::Path, delay: Option<&str>) {
     assert!(c.output().unwrap().status.success());
 }
 fn stop(runtime: &std::path::Path) {
-    Command::new(env!("CARGO_BIN_EXE_cordgeist"))
+    let output = Command::new(env!("CARGO_BIN_EXE_cordgeist"))
         .arg("--runtime")
         .arg(runtime)
         .args(["daemon", "stop"])
         .output()
         .unwrap();
+    assert!(output.status.success());
+    for _ in 0..100 {
+        if !runtime.join("cordgeist/daemon.sock").exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("daemon socket remains after successful stop");
 }
 fn acquire_after(runtime: &std::path::Path) {
     let p = Command::new(env!("CARGO_BIN_EXE_cordgeist"))
@@ -512,7 +520,7 @@ fn text_only_mobile_workflow_uses_readable_labels_and_never_authority() {
             .iter()
             .filter(|t| t["name"].as_str().unwrap().starts_with("mobile_"))
             .count(),
-        8
+        20
     );
     for t in list["result"]["tools"].as_array().unwrap() {
         let schema = t["inputSchema"].to_string();

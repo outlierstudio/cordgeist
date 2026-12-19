@@ -645,11 +645,7 @@ impl Session {
         budget: Duration,
         cancel: &Cancel,
     ) -> ReportResult {
-        let max_budget = if matches!(&transition, Transition::Text(_)) {
-            Duration::from_secs(120)
-        } else {
-            Duration::from_secs(10)
-        };
+        let max_budget = transition.max_budget();
         if budget.is_zero() || budget > max_budget {
             return ReportResult {
                 delivery: Delivery::NotSent,
@@ -670,11 +666,7 @@ impl Session {
             delivery: Delivery::NotSent,
             error: Some(Failure::code(code)),
         };
-        let max_budget = if matches!(&transition, Transition::Text(_)) {
-            Duration::from_secs(120)
-        } else {
-            Duration::from_secs(10)
-        };
+        let max_budget = transition.max_budget();
         let Some(remaining) = deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())

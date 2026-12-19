@@ -160,3 +160,62 @@ fn sample_auth() -> LeaseAuth {
         fence: Fence(1),
     }
 }
+
+#[test]
+fn ipc_uses_service_budgets_for_ocr_and_ordinary_calls() {
+    for (call, range) in [
+        (
+            Call::Text {
+                auth: sample_auth(),
+                frame_id: None,
+                language: "eng".into(),
+            },
+            5000..=10000,
+        ),
+        (Call::Doctor { device: None }, 1..=1500),
+        (
+            Call::Hold {
+                auth: sample_auth(),
+                seq: ActionSeq(1),
+                frame_id: FrameId("test".into()),
+                point: Point { x: 1., y: 1. },
+                duration_ms: 10_000,
+            },
+            10_001..=11_500,
+        ),
+        (
+            Call::Type {
+                auth: sample_auth(),
+                seq: ActionSeq(1),
+                frame_id: FrameId("test".into()),
+                text: "a".repeat(256),
+                submit: true,
+            },
+            6500..=12000,
+        ),
+    ] {
+        let dir = private_dir();
+        let path = dir.path().join("sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let _: Hello = framing::receive(&mut stream, deadline).unwrap();
+            framing::send(
+                &mut stream,
+                &Welcome {
+                    version: ProtocolVersion,
+                    boot_id: BootId("boot".into()),
+                    compatible: true,
+                    device_control_available: false,
+                },
+                deadline,
+            )
+            .unwrap();
+            let request: Request = framing::receive(&mut stream, deadline).unwrap();
+            request.deadline_ms
+        });
+        let _ = client::exchange(&path, call, Instant::now() + Duration::from_secs(12));
+        assert!(range.contains(&server.join().unwrap()));
+    }
+}

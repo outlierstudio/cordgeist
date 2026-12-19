@@ -136,6 +136,31 @@ pub fn parse(xml: &[u8], screen: Size) -> Result<Vec<Element>, ErrorCode> {
     }
     Ok(elements)
 }
+/// UIAutomator can expose a browser container before its accessibility children.
+pub(crate) fn empty_webview(xml: &[u8]) -> bool {
+    let mut reader = Reader::from_reader(xml);
+    let mut webview = false;
+    loop {
+        let Ok(event) = reader.read_event() else {
+            return false;
+        };
+        let empty = matches!(event, Event::Empty(_));
+        match event {
+            Event::Start(node) | Event::Empty(node) => {
+                webview = node.name().as_ref() == "node"
+                    && node.attributes().flatten().any(|a| {
+                        a.key.as_ref() == "class" && a.value.as_ref() == "android.webkit.WebView"
+                    });
+                if empty && webview {
+                    return true;
+                }
+            }
+            Event::End(_) if webview => return true,
+            Event::Eof => return false,
+            _ => {}
+        }
+    }
+}
 pub fn xml_body(output: &[u8]) -> Option<&[u8]> {
     let start = output.windows(10).position(|s| s == b"<hierarchy")?;
     let end = output.windows(12).rposition(|s| s == b"</hierarchy>")? + 12;

@@ -1,5 +1,8 @@
 name: software
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 jobs:
   software:
     runs-on: ubuntu-latest
@@ -8,6 +11,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: rustfmt, clippy
+      - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - run: node tests/keyboard-area.mjs
       - run: ./scripts/check.sh
   native:
     runs-on: ubuntu-latest
@@ -18,5 +23,6 @@ jobs:
       - name: Trust the checked-out workspace in the container
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: rustup toolchain install 1.97.1 --profile minimal
+      - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
       - run: ./scripts/build-native.sh
       - run: ./scripts/check-native.sh

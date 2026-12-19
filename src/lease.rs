@@ -98,6 +98,12 @@ impl Authority {
     pub(crate) fn expired(&self, now: u64, active: bool) -> bool {
         !active && self.grant.is_some() && now >= self.idle_deadline_ms
     }
+    pub(crate) fn current_lease(&self) -> Option<&LeaseId> {
+        self.grant
+            .as_ref()
+            .filter(|_| !self.invalid)
+            .map(|auth| &auth.lease_id)
+    }
     pub(crate) fn fence(&self) -> Fence {
         self.fence
     }

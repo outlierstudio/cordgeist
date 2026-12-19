@@ -382,29 +382,35 @@ impl IdentityRegistry {
                 return Err(code);
             }
         };
-        if routes.len() != 1 {
-            let _ = self.invalidate();
-            return Err(if routes.is_empty() {
-                ErrorCode::DeviceDisconnected
-            } else {
-                ErrorCode::DeviceIdentityAmbiguous
-            });
-        }
-        let new = trial.resolve(&routes[0])?;
-        let Some(old) = self.current.get(&new.reference().device_id) else {
+        if routes.is_empty() {
             let _ = self.invalidate();
             return Err(ErrorCode::DeviceDisconnected);
-        };
-        let same = old.route.usb().topology().ok() == new.usb().topology().ok()
-            && old.route.adb_attachment().transport_id == new.adb_attachment().transport_id
-            && old.route.adb_attachment().serial == new.adb_attachment().serial
-            && old.route.kind() == new.kind();
-        if !same {
-            let _ = self.invalidate();
-            return Err(ErrorCode::DeviceIdentityAmbiguous);
         }
-        let id = new.reference().device_id.clone();
-        self.current.get_mut(&id).unwrap().captured_at = Instant::now();
+        let mut renewed = Vec::with_capacity(routes.len());
+        for route in &routes {
+            let new = trial.resolve(route)?;
+            let Some(old) = self.current.get(&new.reference().device_id) else {
+                let _ = self.invalidate();
+                return Err(ErrorCode::DeviceDisconnected);
+            };
+            let same = old.route.usb().topology().ok() == new.usb().topology().ok()
+                && old.route.adb_attachment().transport_id == new.adb_attachment().transport_id
+                && old.route.adb_attachment().serial == new.adb_attachment().serial
+                && old.route.kind() == new.kind();
+            if !same {
+                let _ = self.invalidate();
+                return Err(ErrorCode::DeviceIdentityAmbiguous);
+            }
+            renewed.push(new.reference().device_id.clone());
+        }
+        if renewed.len() != self.current.len() {
+            // A tracked device produced no route in the fresh snapshot.
+            let _ = self.invalidate();
+            return Err(ErrorCode::DeviceDisconnected);
+        }
+        for id in renewed {
+            self.current.get_mut(&id).unwrap().captured_at = Instant::now();
+        }
         Ok(())
     }
     pub fn resolve(&self, reference: &RouteRef) -> Result<ResolvedRoute, ErrorCode> {

@@ -10,7 +10,7 @@ use std::{
     fs::OpenOptions,
     io::{self, Read},
     os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -31,8 +31,9 @@ struct Cli {
     runtime: Option<PathBuf>,
     #[arg(long, global = true)]
     autostart: bool,
-    #[arg(long, global = true, default_value_t = 1200)]
-    deadline_ms: u64,
+    /// Override the operation deadline. Defaults account for gesture and typing duration.
+    #[arg(long, global = true)]
+    deadline_ms: Option<u64>,
     /// Opt in to a bounded screenshot after an action. Default returns receipt only.
     #[arg(long, global = true)]
     observe_after: bool,
@@ -49,8 +50,8 @@ enum CommandKind {
         device: Option<String>,
         #[arg(long)]
         adb: Option<PathBuf>,
-        #[arg(long, default_value_t = 5037)]
-        adb_port: u16,
+        #[arg(long)]
+        adb_port: Option<u16>,
     },
     /// Device inventory.
     #[command(alias = "inventory")]
@@ -162,6 +163,22 @@ enum CommandKind {
         #[command(subcommand)]
         action: Option<McpCmd>,
     },
+    /// Hosted relay: agents dial out to it; remote MCP clients hit /mcp.
+    /// Reads CORDGEIST_RELAY_AGENT_TOKEN and CORDGEIST_RELAY_CLIENT_TOKEN.
+    Relay {
+        #[arg(long)]
+        bind: String,
+    },
+    /// Dial out to a hosted relay and serve the local daemon through it.
+    /// Reads CORDGEIST_RELAY_TOKEN; opens no ports.
+    Remote {
+        /// Base URL of the relay, e.g. https://relay.example.com
+        #[arg(long)]
+        relay: String,
+        /// Loopback MCP token file, same as `mcp remote`.
+        #[arg(long)]
+        token_file: PathBuf,
+    },
 }
 #[derive(Subcommand)]
 enum MediaCmd {
@@ -224,7 +241,7 @@ enum SetupCmd {
         #[arg(long, default_value_t = 900)]
         seconds: u64,
     },
-    /// Optional synthetic target verification; generic mapping needs no calibration.
+    /// Read mapper evidence or explicitly verify the owned synthetic targets.
     Calibrate {
         #[arg(long)]
         device: Option<String>,
@@ -237,20 +254,42 @@ enum SetupCmd {
 }
 pub fn run() -> i32 {
     let cli = Cli::parse();
+    let json = cli.json;
     match execute(cli) {
         Ok(code) => code,
         Err(error) => {
-            emit(
-                false,
-                &serde_json::json!({"ok": false, "code": "cli-error", "recovery": error.to_string()}),
-            );
+            let (kind, recovery) = match error.kind() {
+                io::ErrorKind::PermissionDenied | io::ErrorKind::NotADirectory => (
+                    "unsafe-path",
+                    "Check the path, runtime ownership and private file permissions.",
+                ),
+                io::ErrorKind::AlreadyExists => (
+                    "file-exists",
+                    "Choose a new private output path. Existing files are never overwritten.",
+                ),
+                io::ErrorKind::NotFound => ("not-found", "Check the requested file or executable."),
+                io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => (
+                    "invalid-request",
+                    "Check command arguments, deadline and input format.",
+                ),
+                io::ErrorKind::AddrInUse => {
+                    ("address-in-use", "Check the running daemon and endpoint.")
+                }
+                _ => (
+                    "local-io",
+                    "Check daemon status and local configuration. Inspect action status before retrying input.",
+                ),
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": false,"code":"cli-error","kind":kind,"recovery":recovery})
+                );
+            } else {
+                eprintln!("cli-error kind={kind} {recovery}");
+            }
             2
         }
-    }
-}
-fn emit(json: bool, value: &serde_json::Value) {
-    if json {
-        println!("{value}");
     }
 }
 fn execute(cli: Cli) -> io::Result<i32> {
@@ -262,6 +301,8 @@ fn execute(cli: Cli) -> io::Result<i32> {
         observe_after,
         command,
     } = cli;
+    let action_deadline = deadline_ms;
+    let deadline_ms = deadline_ms.unwrap_or(1200);
     match command {
         CommandKind::Daemon {
             action: DaemonCmd::Run,
@@ -322,7 +363,7 @@ fn execute(cli: Cli) -> io::Result<i32> {
                 json,
                 runtime,
                 autostart,
-                deadline_ms,
+                action_deadline,
                 observe_after,
                 lease_file,
                 |auth, seq| Call::MediaPush {
@@ -337,7 +378,7 @@ fn execute(cli: Cli) -> io::Result<i32> {
             let runtime = runtime_dir(runtime)?;
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(
-                &mut std::io::stdin().take(8 * 1024 * 1024 + 1),
+                &mut std::io::stdin().take(crate::media::LIMIT + crate::mcp::MAX_TOKEN as u64 + 2),
                 &mut bytes,
             )?;
             let Some(split) = bytes.iter().position(|b| *b == b'\n') else {
@@ -349,7 +390,7 @@ fn execute(cli: Cli) -> io::Result<i32> {
             };
             let presented = &bytes[..split];
             let payload = &bytes[split + 1..];
-            if !token_matches(&token_file, presented)? {
+            if !crate::mcp::same(&crate::mcp::read_token(&token_file)?, presented) {
                 return finish(
                     json,
                     &serde_json::json!({"ok":false,"code":"lease-invalid","recovery":"The staging token does not match the mode 0600 file."}),
@@ -363,6 +404,28 @@ fn execute(cli: Cli) -> io::Result<i32> {
                 &serde_json::json!({"ok":true,"staged": staged.display().to_string(), "imported": false}),
                 0,
             )
+        }
+        CommandKind::Relay { bind } => {
+            // The relay holds no daemon state; it must not require a runtime dir.
+            match tokio::runtime::Runtime::new()?.block_on(crate::relay::serve(&bind)) {
+                Ok(()) => Ok(0),
+                Err(error) => {
+                    eprintln!("cordgeist: {error}");
+                    Ok(1)
+                }
+            }
+        }
+        CommandKind::Remote { relay, token_file } => {
+            let runtime = runtime_dir(runtime)?;
+            let result = tokio::runtime::Runtime::new()?
+                .block_on(crate::remote::run(runtime, token_file, &relay));
+            match result {
+                Ok(()) => Ok(0),
+                Err(error) => {
+                    eprintln!("cordgeist: {error}");
+                    Ok(1)
+                }
+            }
         }
         CommandKind::Mcp { action } => {
             let runtime = runtime_dir(runtime)?;
@@ -384,7 +447,7 @@ fn execute(cli: Cli) -> io::Result<i32> {
             let Some(dir) = ensure(runtime, true, json)? else {
                 return Ok(2);
             };
-            call(json, &dir, 10_000, Call::Doctor { device: None }, None)
+            call(json, &dir, deadline_ms, Call::Doctor { device: None }, None)
         }
         CommandKind::Setup {
             action: Some(SetupCmd::TestArea { port, seconds }),
@@ -429,6 +492,7 @@ fn execute(cli: Cli) -> io::Result<i32> {
             let Some(dir) = ensure(runtime, autostart, json)? else {
                 return Ok(2);
             };
+            let pending = LeaseFile::prepare(&lease_file)?;
             let device_id = device.clone();
             match exchange(
                 &dir,
@@ -443,8 +507,28 @@ fn execute(cli: Cli) -> io::Result<i32> {
                 Reply::Ready(response) => {
                     if let ResponseOutcome::Success { result } = &response.outcome
                         && let OperationResult::Acquire(grant) = result.as_ref()
+                        && let Err(error) = pending.publish(grant)
                     {
-                        LeaseFile::create(&lease_file, grant)?;
+                        let release = Call::Release {
+                            auth: grant.auth.clone(),
+                        };
+                        let released = match exchange(&dir, DEFAULT_OPERATION_MS, release) {
+                            Ok(Reply::Ready(Response {
+                                outcome: ResponseOutcome::Success { result },
+                                ..
+                            })) => {
+                                matches!(result.as_ref(), OperationResult::Release(end) if end.cleanup==Cleanup::Neutral)
+                            }
+                            _ => false,
+                        };
+                        if !released {
+                            return finish(
+                                json,
+                                &serde_json::json!({"ok":false,"code":"lease-storage-uncertain","recovery":"Lease file publication failed. Check ownership and revoke the test lease before acquiring again."}),
+                                3,
+                            );
+                        }
+                        return Err(error);
                     }
                     present(json, response, None)
                 }
@@ -525,7 +609,7 @@ fn execute(cli: Cli) -> io::Result<i32> {
             json,
             runtime,
             autostart,
-            deadline_ms,
+            action_deadline,
             observe_after,
             lease_file,
             |auth, seq| Call::Tap {
@@ -548,7 +632,7 @@ fn execute(cli: Cli) -> io::Result<i32> {
                 json,
                 runtime,
                 autostart,
-                deadline_ms,
+                action_deadline,
                 observe_after,
                 lease_file,
                 |auth, seq| Call::Swipe {
@@ -571,7 +655,7 @@ fn execute(cli: Cli) -> io::Result<i32> {
             json,
             runtime.clone(),
             autostart,
-            deadline_ms,
+            action_deadline,
             observe_after,
             lease_file,
             |auth, seq| Call::Hold {
@@ -599,7 +683,7 @@ fn execute(cli: Cli) -> io::Result<i32> {
                 json,
                 runtime,
                 autostart,
-                deadline_ms,
+                action_deadline,
                 observe_after,
                 lease_file,
                 |auth, seq| Call::Type {
@@ -619,7 +703,7 @@ fn execute(cli: Cli) -> io::Result<i32> {
             json,
             runtime,
             autostart,
-            deadline_ms,
+            action_deadline,
             observe_after,
             lease_file,
             |auth, seq| Call::Key {
@@ -671,7 +755,7 @@ fn action_call(
     json: bool,
     runtime: Option<PathBuf>,
     autostart: bool,
-    deadline_ms: u64,
+    deadline_ms: Option<u64>,
     observe_after: bool,
     lease_file: PathBuf,
     build: impl FnOnce(LeaseAuth, ActionSeq) -> Call,
@@ -679,13 +763,19 @@ fn action_call(
     let Some(runtime) = ensure(runtime, autostart, json)? else {
         return Ok(2);
     };
-    if !(1..=1500).contains(&deadline_ms) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
     let lease = LeaseFile::open(&lease_file)?;
     let mut allocation = lease.allocate()?;
     let seq = allocation.seq();
     let call = build(allocation.auth().clone(), seq);
+    let cap = call.budget_ms(DEFAULT_OPERATION_MS);
+    let deadline_ms = deadline_ms.unwrap_or_else(|| call.budget_ms(1200));
+    if !(1..=cap).contains(&deadline_ms) {
+        return finish(
+            json,
+            &serde_json::json!({"ok":false,"code":"invalid-request","recovery":format!("Choose a deadline between 1 and {cap} ms for this action.")}),
+            2,
+        );
+    }
     let deadline = Instant::now() + Duration::from_millis(deadline_ms);
     match ipc::client::exchange_observing(&socket(&runtime), call, deadline, observe_after) {
         Ok(response) => {
@@ -733,15 +823,7 @@ fn call(
     }
 }
 fn exchange(runtime: &Path, deadline_ms: u64, call: Call) -> io::Result<Reply> {
-    let cap = if call.is_app_launch() {
-        APP_LAUNCH_TIMEOUT_MS
-    } else if matches!(call, Call::Calibrate { .. }) {
-        60_000
-    } else if matches!(call, Call::Screenshot { .. }) {
-        10_000
-    } else {
-        1500
-    };
+    let cap = call.budget_ms(DEFAULT_OPERATION_MS);
     if !(1..=cap).contains(&deadline_ms) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -774,7 +856,11 @@ fn present(json: bool, response: Response, seq: Option<u64>) -> io::Result<i32> 
     let mut value = serde_json::to_value(&response).map_err(|_| io::Error::other("encode"))?;
     redact(&mut value);
     let code = match &response.outcome {
+        ResponseOutcome::Success { result } if result.incomplete_action() => 2,
         ResponseOutcome::Success { result } if matches!(result.as_ref(), OperationResult::Calibrate(r) if !r.verified) => {
+            2
+        }
+        ResponseOutcome::Success { result } if matches!(result.as_ref(), OperationResult::Doctor(r) if !r.checks.iter().any(|c| c.code == "phone-ready")) => {
             2
         }
         ResponseOutcome::Success { .. } => 0,
@@ -794,23 +880,35 @@ fn present(json: bool, response: Response, seq: Option<u64>) -> io::Result<i32> 
             error.code, error.phase, error.recovery
         );
     } else if let ResponseOutcome::Success { result } = &response.outcome
+        && let OperationResult::Doctor(doctor) = result.as_ref()
+    {
+        for check in &doctor.checks {
+            println!("{}: {}", check.code, check.recovery);
+        }
+    } else if let ResponseOutcome::Success { result } = &response.outcome
         && let OperationResult::Calibrate(calibration) = result.as_ref()
     {
         println!("{}", calibration.recovery);
     } else {
         if let ResponseOutcome::Success { result } = &response.outcome
-            && let OperationResult::Tap(action)
-            | OperationResult::Swipe(action)
-            | OperationResult::Hold(action)
-            | OperationResult::Type(action)
-            | OperationResult::Key(action)
-            | OperationResult::Android(action) = result.as_ref()
+            && let Some(action) = result.action()
         {
+            if result.incomplete_action() {
+                eprintln!(
+                    "seq {} input={:?} cleanup={:?} cancelled={} — inspect action status before retrying",
+                    action.receipt.seq.0,
+                    action.receipt.input_status,
+                    action.receipt.cleanup,
+                    action.receipt.cancelled
+                );
+            }
             for warning in &action.warnings {
                 eprintln!("{warning}");
             }
         }
-        println!("ok {}", response_method(&response));
+        if code == 0 {
+            println!("ok {}", response_method(&response));
+        }
     }
     Ok(code)
 }
@@ -864,12 +962,12 @@ fn parse_point(text: &str) -> io::Result<Point> {
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
     })
 }
-struct EchoRestore(Option<libc::termios>);
+struct EchoRestore(i32, Option<libc::termios>);
 impl Drop for EchoRestore {
     fn drop(&mut self) {
-        if let Some(saved) = self.0.take() {
+        if let Some(saved) = self.1.take() {
             unsafe {
-                libc::tcsetattr(0, libc::TCSANOW, &saved);
+                libc::tcsetattr(self.0, libc::TCSANOW, &saved);
             }
         }
     }
@@ -884,39 +982,62 @@ fn media_kind(kind: &str) -> io::Result<MediaKind> {
         )),
     }
 }
-fn token_matches(path: &Path, presented: &[u8]) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o777 != 0o600 {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+fn terminal_settings(fd: i32) -> io::Result<libc::termios> {
+    let mut settings = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::tcgetattr(fd, settings.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    let mut token = std::fs::read(path)?;
-    while token.last() == Some(&b'\n') {
-        token.pop();
+    Ok(unsafe { settings.assume_init() })
+}
+fn disable_echo(fd: i32) -> io::Result<EchoRestore> {
+    let saved = match terminal_settings(fd) {
+        Ok(settings) => settings,
+        Err(error) if error.raw_os_error() == Some(libc::ENOTTY) => {
+            return Ok(EchoRestore(fd, None));
+        }
+        Err(error) => return Err(error),
+    };
+    let restore = EchoRestore(fd, Some(saved));
+    let mut quiet = saved;
+    quiet.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    if token.len() != presented.len() {
-        return Ok(false);
+    if terminal_settings(fd)?.c_lflag & (libc::ECHO | libc::ECHONL) != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let mut diff = 0u8;
-    for (a, b) in token.iter().zip(presented) {
-        diff |= a ^ b;
+    Ok(restore)
+}
+#[test]
+fn echo_guard_restores_private_pty() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut master, mut slave) = (-1, -1);
+    unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null()
+            ),
+            0
+        );
     }
-    Ok(diff == 0)
+    let _master = unsafe { OwnedFd::from_raw_fd(master) };
+    let _slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    let before = terminal_settings(slave).unwrap().c_lflag;
+    let guard = disable_echo(slave).unwrap();
+    assert_eq!(terminal_settings(slave).unwrap().c_lflag & libc::ECHO, 0);
+    drop(guard);
+    assert_eq!(terminal_settings(slave).unwrap().c_lflag, before);
+}
+#[test]
+fn echo_probe_failure_is_not_a_pipe() {
+    assert!(disable_echo(-1).is_err());
 }
 fn read_secret() -> io::Result<String> {
-    let mut saved = std::mem::MaybeUninit::<libc::termios>::uninit();
-    let tty = unsafe { libc::tcgetattr(0, saved.as_mut_ptr()) } == 0;
-    let _restore = EchoRestore(if tty {
-        let saved = unsafe { saved.assume_init() };
-        let mut quiet = saved;
-        quiet.c_lflag &= !libc::ECHO;
-        unsafe {
-            libc::tcsetattr(0, libc::TCSANOW, &quiet);
-        }
-        Some(saved)
-    } else {
-        None
-    });
+    let _restore = disable_echo(libc::STDIN_FILENO)?;
     let mut bytes = Vec::new();
     io::stdin().take(4096).read_to_end(&mut bytes)?;
     if bytes.len() == 4096 {
@@ -952,10 +1073,16 @@ fn prepare(path: &Path) -> io::Result<()> {
     if !path.is_absolute() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    std::fs::create_dir_all(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o700 {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o777 != 0o700 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(())
@@ -1020,16 +1147,10 @@ fn start_daemon(runtime: &Path, json: bool, announce: bool) -> io::Result<i32> {
             child.env("CORDGEIST_EFFECT_LOG", log);
         }
     }
-    if let Ok(adb) = std::env::var("CORDGEIST_ADB")
-        && Path::new(&adb).is_absolute()
-    {
-        child.env("CORDGEIST_ADB", adb);
-    }
-    if let Ok(port) = std::env::var("CORDGEIST_ADB_PORT")
-        && port.len() < 8
-        && port.bytes().all(|b| b.is_ascii_digit())
-    {
-        child.env("CORDGEIST_ADB_PORT", port);
+    for key in ["CORDGEIST_ADB", "CORDGEIST_ADB_PORT"] {
+        if let Some(value) = std::env::var_os(key) {
+            child.env(key, value);
+        }
     }
     // SAFETY: setsid runs only in the forked child, before exec.
     unsafe {
@@ -1160,9 +1281,16 @@ fn doctor(
     _runtime_path: Option<PathBuf>,
     device: Option<String>,
     adb_path: Option<PathBuf>,
-    port: u16,
+    port: Option<u16>,
     json: bool,
 ) -> io::Result<i32> {
+    let Ok(port @ 1..) = port.map_or_else(crate::adb::configured_port, Ok) else {
+        return finish(
+            json,
+            &serde_json::json!({"ok":false,"code":"invalid-request","recovery":"Set a valid ADB port (1-65535)."}),
+            2,
+        );
+    };
     if device.is_some() {
         return finish(
             json,
@@ -1188,4 +1316,18 @@ fn doctor(
         }
     }
     Ok(if report.ready { 0 } else { 2 })
+}
+
+#[test]
+fn incomplete_action_fails_cli() {
+    for (status, cleanup, code) in [
+        (InputStatus::Unknown, Cleanup::Neutral, 2),
+        (InputStatus::Sent, Cleanup::Pending, 2),
+        (InputStatus::Sent, Cleanup::Neutral, 0),
+    ] {
+        assert_eq!(
+            present(false, synthetic_action(status, cleanup), Some(1)).unwrap(),
+            code
+        );
+    }
 }

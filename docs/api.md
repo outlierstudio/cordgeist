@@ -2,11 +2,11 @@
 
 [contracts.json](contracts.json) is generated from the Rust DTOs and catalogue.
 It contains versioned request/response envelopes and typed results for all planned methods, action admission,
-lease grants/authentication, frame provenance, generic/optional calibrated transforms, receipts,
+lease grants/authentication, frame provenance, geometry and calibration state, receipts,
 capabilities, partial media states, and structured errors. Run
 `./scripts/generate-docs.sh --check` to detect drift. The catalogue coverage test
 compares every method against both request and result schemas, roundtrip fixtures,
-the public documentation table.
+the documentation table and plan.
 
 The production Service dispatcher joins discovery, canonical leases, scheduling,
 the native owner-thread Session, observations and truthful receipts over the
@@ -19,7 +19,7 @@ application verification. A catalogue entry alone is not a hardware capability.
 Implemented framing: four-byte big-endian JSON length, ceiling 8 MiB before allocation,
 request version/ID/deadline, matching response ID and boot. The Service embedding
 owns authority and the existing Session owner threads; clients never instantiate
-a second controller.
+a second controller. See decision 0013 for limits and software-only setup.
 
 All mutations require lease-scoped actionSeq. Matching authenticated retries
 return original receipts before validating stale frames; mismatches fail. Evicted
@@ -81,11 +81,17 @@ content, receipt/observation separation and trusted profile/publication provenan
 OCR confidence/bounds, media import and real device/profile acceptance remain
 pending. Software injection never sets physical capability evidence to verified.
 
-A request deadline is a relative service execution budget, at most 1500ms in this
-unit. Server passes its original absolute 2s exchange deadline (started before
-handshake) through Dispatcher into Service. The effective operation deadline is
-the earlier of that Instant and the validated execution budget; request framing,
-admission, action/capture execution and receipt waits cannot renew it. A deadline
+Call::budget_ms caps ordinary requests at 1500 ms. Swipe, hold and drag
+allow the total gesture duration plus 500 ms when longer than the ordinary
+budget. Drag dwell and movement together must fit 10 seconds. Text allows
+1500 ms plus 35 ms per input byte and optional Enter, capped at 120 seconds.
+The 30-second frame limit still applies. At admission and dispatch the actor
+rejects a gesture or text plan with frame-expired if its minimum duration
+exceeds the remaining frame lifetime. Long actions resample USB and ADB
+identity while running. A changed attachment cannot inherit the action.
+The server bounds framing to two seconds and longer exchanges to the operation
+cap measured from exchange start. A shorter caller budget still applies.
+Admission, execution and receipt waits cannot renew it. A deadline
 can end the caller's wait while owned native cleanup/completion continues. On
 client timeout/disconnect, retain the
 original lease/sequence and query actions.status or repeat the identical request;
@@ -113,6 +119,8 @@ The payload is in `value`; requests retain their existing `call`/`params` shapes
 | `leases.revoke` | exact device | LeaseEndResult: optional ended lease, fence and cleanup |
 | `observations.screenshot` | auth, longest edge, settle budget | ScreenshotResult: PNG content, frame, optional settled flag |
 | `input.tap` | auth, sequence, frame, point | ActionResult: receipt and optional observation |
+| `input.drag` | auth, sequence, frame, endpoints, dwell, duration | ActionResult |
+| `input.doubletap` | auth, sequence, frame, point | ActionResult |
 | `input.swipe` | auth, sequence, frame, endpoints, duration | ActionResult |
 | `input.hold` | auth, sequence, frame, point, duration | ActionResult |
 | `input.type` | auth, sequence, frame, text | ActionResult; never echoes typed text |
@@ -120,6 +128,8 @@ The payload is in `value`; requests retain their existing `call`/`params` shapes
 | `actions.status` | auth, sequence | ActionStatusResult: queued, executing, or final action |
 | `actions.cancel` | auth, sequence | CancelResult: requested/cancelled/already-final plus cleanup |
 | `observations.text` | auth, optional frame, language | TextResult: frame, language, words/confidence/bounds |
+| `observations.viewport` | auth | ViewportResult: logical display size and rotation |
+| `apps.foreground` | auth | ForegroundAppResult: resumed activity package |
 | `media.push` | auth, sequence, source, kind | MediaPushResult: receipt and independent copy/index/picker states |
 
 `setup.calibrate` is local-only daemon setup. It reserves exclusive ownership
@@ -133,8 +143,7 @@ input. Its setup exchange has a separate maximum 60-second budget (four bounded
 10-second observations plus axis discovery and cleanup); each touch retains the
 ordinary finite input cap. `--budget-ms` can shorten setup. Successful target observations and neutral cleanup permit private profile storage.
 Restart revalidates the same phone/build, descriptor settings, display and live
-axes before ordinary control becomes ready. Note 9 development target evidence
-is recorded in progress; S24 Ultra release gates remain pending.
+axes before ordinary control becomes ready. Repeat calibration when the phone or display configuration changes.
 
 ## Selected mobile operations
 
@@ -144,12 +153,12 @@ that token is not a screenshot or PNG. Legacy screenshot-pixel input cannot
 consume a geometry-only token. `apps.list` returns validated package IDs, with
 appName equal to packageName. Neither returns owner credentials through MCP.
 
-`input.android` is a typed launch-app or BACK/HOME/ENTER command. It uses the
+`input.android` is a typed app, URL or orientation command. It uses the
 same authority, original deadline, sequence/replay records and owner-thread
 queue as HID. Non-coordinate controls require exact route/authority but no
 image; they retire prior UI provenance. Native transport is explicitly adb.
 No arbitrary shell or ADB touch/swipe/typing request exists. ASCII submit=true
-keeps typing plus ADB ENTER under one mutation identity; partial/unknown stays
+keeps typing plus HID ENTER under one mutation identity; partial/unknown stays
 partial/unknown. Ordinary typing remains HID.
 
 Request.coordinateSpace defaults returned-image-pixels for existing clients.
@@ -166,7 +175,7 @@ Returned-image coordinates scale by screen/image dimensions before HID conversio
 Mobile screen coordinates translate explicitly through that same geometry. Old
 verified profiles retain their original endpoint mapping; their calculations are
 not rewritten. Generic mapping is detected capability, not calibrated evidence.
-Explicit fresh observations can refresh generic geometry and retire old frames;
-receipts and sequence high-water marks survive. Rotation outside zero warns that
-landscape is experimental and taps may be rotated. Unknown or ambiguous geometry
-still fails closed. Optional input-mapper parsing is not a normal setup gate.
+A fresh observation that changes geometry retires old frames and verification.
+Receipts and sequence high-water marks survive. Normal HID requires verified
+mapping. Setup checks mapper evidence before the explicit owned-target probe.
+Only that probe can place calibration touches before verification.
