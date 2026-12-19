@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.0
+
+- Add single-contact drag, double tap, long press, command batches and optional local OCR.
+- Add explicit device selection, per-phone leases, remote relay support and a shell skill.
+- Send Enter through AOA HID and pace long keyboard input. Check device identity during long actions.
+- Preserve action identity during recovery and distinguish transfer failures from invalid requests.
+
 ## 0.1.0
 
 - Single-phone Linux USB AOA HID CLI/daemon and official rmcp local stdio.

@@ -1,91 +1,53 @@
 <div align="center">
-<h1>Cordgeist</h1>
+<h1>Cordgeist v2</h1>
 <p>Give AI agents real hands on an Android phone over USB.</p>
 <a href="LICENSE"><img src="https://img.shields.io/github/license/outlierstudio/cordgeist" alt="MIT license"></a>
 <a href="https://github.com/outlierstudio/cordgeist"><img src="https://img.shields.io/github/stars/outlierstudio/cordgeist" alt="GitHub stars"></a>
 </div>
 
-**Your phone thinks a real touchscreen and keyboard just got plugged in.** No root, no app on the phone. Touch and typing use hardware input rather than framework event injection.
-Navigate apps and Settings; behavior in apps that filter injected input still needs per-app testing.
+Cordgeist lets agents control an Android phone through a Linux CLI or MCP client. Android sees a USB touchscreen and keyboard. ADB supplies screenshots, UI elements, app controls and file transfer. No root or phone app is required.
 
-<!-- demo -->
+## What’s new in v2
 
-**"open settings and turn on dark mode"**
-<!-- demo: dark-mode.mp4 -->
-
-**"launch 5 apps as fast as you can"**
-<!-- demo: five-apps.mp4 -->
-
-**"type a message in the search bar"**
-<!-- demo: typing.mp4 -->
-
-> [!IMPORTANT]
-> Requires a **Linux x86_64 host** and an unlocked Android phone over USB with USB debugging authorized.
-> Only the **Galaxy Note 9 (Android 10, portrait)** has been tested. Other phones are untested.
-
-## Quickstart
-
-Install a [release archive or source build](#install), connect and authorize the phone, then run:
-
-```sh
-install -d -m 700 "$HOME/.local/state/cordgeist"
-cordgeist --runtime "$HOME/.local/state/cordgeist" setup
-cordgeist --runtime "$HOME/.local/state/cordgeist" doctor --json
-```
-
-Next, [configure your MCP client](#use-it-with-an-agent) with that executable and runtime, and open a fresh chat.
-
-```mermaid
-flowchart LR
-    Agent <--> MCP["MCP stdio"]
-    MCP <--> Daemon["Cordgeist daemon"]
-    Daemon --> HID["USB HID"]
-    HID -->|Touch and keys| Phone["Android phone"]
-    Daemon <--> ADB
-    ADB <-->|Launch, screenshots, UI elements, buttons| Phone
-```
-
-## Features
-
-- **Measured mapping:** maximum Android-mapped error **1.343 px over 9 points** on a Galaxy Note 9; optional calibration, generic mapping by default.
-- **US-ANSI keyboard typing:** ASCII through HID; recorded short typing sample **0.219 s**, a single earlier result, not a benchmark.
-- **Touch and swipes:** element-center clicks, coordinate taps, directional swipes and legacy holds.
-- **App control and observation:** common-name/package launch, UI elements and explicit screenshots; actions skip automatic after-images.
-- **Typed receipts:** `sent`, `partial`, `not-sent` or `unknown`; delivery is separate from application success.
-- **Exclusive ownership:** one owner lease per phone, managed inside each MCP session.
-- **Real agent acceptance:** recorded Cursor run: **11 tool calls, 0 errors**, Bluetooth read without toggling, then hand-back.
-
-These are earlier development results, not fresh hardware acceptance of this source snapshot. See [acceptance evidence](docs/evidence/acceptance.md) and [measurement scope](docs/measurements.md).
+- Use an element reference or screen coordinates to tap, hold, double-tap, swipe or drag.
+- Find visible text with optional local Tesseract OCR. Capture the screen when an app exposes no accessible controls.
+- Launch apps by name, open HTTP and HTTPS links, inspect the foreground app and batch commands.
+- Select an exact phone when several are connected. The daemon manages one exclusive lease per phone.
+- Use [local MCP](docs/mcp.md), the [shell skill](skills/cordgeist-shell/SKILL.md) or the [remote connection guide](docs/remote.md).
 
 ## Install
 
-**Archive:** use the supplied `cordgeist-v0.1.0-linux-x86_64.tar.gz` and matching checksum. No download URL is assumed before a release is published.
-
-```sh
-sha256sum -c cordgeist-v0.1.0-linux-x86_64.tar.gz.sha256
-mkdir -p "$HOME/.local/opt"
-tar -xzf cordgeist-v0.1.0-linux-x86_64.tar.gz -C "$HOME/.local/opt"
-export PATH="$HOME/.local/opt/cordgeist-v0.1.0-linux-x86_64:$PATH"
-```
-
-**Or build:**
-
-Build from source with Rust **1.97.1**, CMake ≥3.20, a C++20 compiler, Ninja, pkg-config, and matching **libusb headers/runtime ≥1.0.30**. Install Google platform-tools `adb` separately and put it on PATH. Build scripts do not fetch dependencies; Cargo needs its locked crates available.
+Build on Linux x86_64 with Rust 1.97.1, CMake ≥3.20, a C++20 compiler, Ninja, pkg-config and matching libusb headers and runtime ≥1.0.30. Install Google platform-tools separately and put `adb` on PATH.
 
 ```sh
 git clone https://github.com/outlierstudio/cordgeist.git
 cd cordgeist
+cargo fetch --locked --target x86_64-unknown-linux-gnu
 ./scripts/build-native.sh
-AOAHID_LIB_DIR="$PWD/build/native-prefix/lib" cargo build --release --locked --features native-aoa
+AOAHID_LIB_DIR="$PWD/build/native-prefix/lib" cargo build --offline --release --locked --features native-aoa
 export PATH="$PWD/target/release:$PATH"
 ```
 
 This build uses the host's libc; it is not a portable binary promise. See [dependencies](docs/dependencies.md) and [portable build requirements](packaging/PORTABLE-BUILD.md).
 For USB permission errors, review and explicitly install the scoped [udev rule](packaging/UDEV.md). Its normal-mode ID covers the tested Samsung; other IDs need a local rule. No silent sudo or driver changes.
 
+## Quickstart
+
+Connect your unlocked phone by USB, enable USB debugging and approve the host key. Close older Cordgeist MCP sessions before switching versions.
+
+```sh
+RUNTIME="$HOME/.local/state/cordgeist"
+install -d -m 700 "$RUNTIME"
+export CORDGEIST_ADB="$(command -v adb)"
+cordgeist --runtime "$RUNTIME" setup
+cordgeist --runtime "$RUNTIME" doctor --json
+```
+
+If setup requests calibration, follow the [Linux setup guide](docs/setup-linux.md) and [CLI workflow](docs/cli.md). Only run the probe with the first target untouched on the Cordgeist test page.
+
 ## Use it with an agent
 
-Run setup first. Use `command -v cordgeist` to locate the executable; replace both absolute paths below with it and the runtime created in Quickstart. JSON/TOML examples do not expand `$HOME`. Use one client at a time and close stale MCP connections. Only Cursor has recorded real-agent acceptance; the other formats are documentation-verified configurations.
+Run setup first. Use `command -v cordgeist` to locate the executable; replace both absolute paths below with it and the runtime created in Quickstart. JSON/TOML examples do not expand `$HOME`. Use one client at a time and close stale MCP connections.
 
 ### Cursor
 
@@ -110,79 +72,20 @@ command = "/absolute/path/cordgeist/target/release/cordgeist"
 args = ["--runtime", "/absolute/path/cordgeist-runtime", "mcp"]
 ```
 
-### Verify it works
+### Try a read-only task
 
-Run `"$CG" --runtime "$RUNTIME" doctor --json`, then open a fresh agent chat:
+Run `cordgeist --runtime "$RUNTIME" doctor --json`, then open a fresh agent chat:
 > Open Settings, search for 'Bluetooth', and tell me whether it's on. Do not toggle Bluetooth. Finish with session_finish.
 
 Prefer listing elements → passing `item.element` to the click tool → listing again. Use a screenshot when needed. If a client says unavailable, check its executable and runtime paths, including any stale global MCP entry. [MCP details](docs/mcp.md).
 
-## MCP tools
+## Using the phone
 
-<!-- Tool names verified against actual official-rmcp tools/list. -->
-Mobile inputs/rectangles use **screen pixels**. Legacy input tools retain **returned-screenshot pixels and frame IDs**; do not mix them.
+Start with a harmless task such as asking the agent to open Settings, read the Bluetooth state without changing it, and finish the session.
 
-### Session
+Use `mobile_list_elements_on_screen` before a tap and again after the screen changes. Pass the element reference directly to the click tool. Mobile coordinates use screen pixels. Legacy tools use the frame and pixel dimensions of the returned screenshot.
 
-| Tool | Purpose |
-|---|---|
-| `system_status` | Read backend readiness and status. |
-| `system_doctor` | Read prerequisite diagnostics; sends no tap. |
-| `devices_list` | List discovered phones. |
-| `actions_status` | Resolve a retained mutation outcome. |
-| `actions_cancel` | Cancel owned work without replaying it. |
-| `session_finish` | Release this MCP session’s phone. |
-
-### Screen
-
-| Tool | Purpose |
-|---|---|
-| `mobile_list_elements_on_screen` | Read labels and element references; bounded screenshot fallback. |
-| `mobile_take_screenshot` | Return a native-size screen PNG and geometry. |
-| `observations_screenshot` | Legacy screenshot with its returned-image frame contract. |
-
-### Input
-
-| Tool | Purpose |
-|---|---|
-| `mobile_click_on_screen_at_coordinates` | Prefer an element reference; server computes its center. |
-| `mobile_swipe_on_screen` | Swipe up/down/left/right through USB HID. |
-| `mobile_type_keys` | Type ASCII through HID; optional submit uses labeled ADB ENTER. |
-| `mobile_press_button` | BACK/HOME/ENTER through explicitly labeled ADB. |
-| `input_tap` | Legacy tap using a screenshot frame and pixels. |
-| `input_swipe` | Legacy swipe using screenshot-frame coordinates. |
-| `input_hold` | Legacy bounded hold using screenshot-frame coordinates. |
-| `input_type` | Legacy ASCII typing with frame validation. |
-| `input_key` | Legacy supported keyboard usage with frame validation. |
-
-### Apps
-
-| Tool | Purpose |
-|---|---|
-| `mobile_launch_app` | Launch a common name or exact package through ADB. |
-| `mobile_list_apps` | List installed package identifiers. |
-
-## Example prompts
-
-- "Open Settings and tell me whether Bluetooth is on. Don't change it."
-- "List the installed app packages."
-- "Show me a screenshot of the current screen."
-- "Scroll down once, then show me what changed."
-- "Type hello into the focused search field without submitting."
-- "Finish the task and release the phone with session_finish."
-
-## Why hardware input?
-
-Framework injection such as `adb shell input` submits software events. Cordgeist's touch and typing instead travel through external USB AOA HID devices registered with Android's input stack. `adb shell getevent -lp` lists input devices; `getevent -lt` can show their events where shell permissions allow. Kernel touch events were used in the Note 9 mapping measurement.
-That mechanism can matter when applications filter injected events, but no app-specific bypass or universal compatibility is established. Apps may distinguish HID input. ADB still supplies app launch, screenshots, UI elements and explicitly labeled BACK/HOME/ENTER; those buttons report `via: adb`.
-
-## Limitations
-
-- Linux host only; one connected phone/client owner. Only Note 9 portrait is measured; other devices and landscape are untested.
-- ASCII/US-ANSI layout only; no arbitrary Unicode or IME support. No Bluetooth HID transport.
-- No OCR, screen recording/streaming, or media MCP tools. Five-app speed and dark-mode workflows have no recorded acceptance here.
-- UI dumps can fail; collection is bounded and falls back to an explicit screenshot/error. Screenshots and labels may reach your chosen model provider.
-- These timings are small samples, not latency guarantees. `sent` never proves that the app did what you intended.
+Typing uses a US-ANSI keyboard layout. Confirm focus first. A `sent` receipt means the HID reports were delivered. Long text can still be arriving, so check the field before submitting. ENTER uses HID. BACK and HOME are unavailable. For secrets use the CLI’s stdin option. Screenshots and UI labels requested over MCP can reach the chosen model provider.
 
 ## Safety
 
